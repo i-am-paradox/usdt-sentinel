@@ -1,0 +1,25 @@
+[Unit]
+Description=USDT Guardian Pro — Telegram Bot Service
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=guardian
+Group=guardian
+WorkingDirectory=/opt/usdt-guardian
+EnvironmentFile=/opt/usdt-guardian/.env
+ExecStart=/opt/usdt-guardian/.venv/bin/python -m apps.telegram_bot.main
+Restart=always
+RestartSec=5s
+KillMode=process
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/usdt-guardian
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

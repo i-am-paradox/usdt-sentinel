@@ -1,0 +1,80 @@
+name: Deploy to VPS
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: "Target deployment environment"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+      confirm:
+        description: "Type 'DEPLOY' to authorize production cutover"
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    name: Controlled Production Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate Confirmation Token
+        run: |
+          if [ "${{ github.event.inputs.confirm }}" != "DEPLOY" ]; then
+            echo "❌ Deployment rejected: confirmation token does not match 'DEPLOY'"
+            exit 1
+          fi
+
+      - name: SSH and Deploy to VPS
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            APP_DIR="/home/ubuntu/usdt-guardian"
+            LOCK_FILE="/home/ubuntu/usdt-guardian/.deploy.lock"
+            ROLLBACK_LOCK="/home/ubuntu/usdt-guardian/.rollback_active"
+
+            echo "🔒 Checking deployment preconditions and locks..."
+            if [ -f "$ROLLBACK_LOCK" ]; then
+              echo "❌ DEPLOYMENT BLOCKED: Emergency rollback lock is active ($ROLLBACK_LOCK)!"
+              echo "Automated CI/CD deployments are forbidden from overwriting an active rollback."
+              echo "To resume deployments, manually verify system health and remove $ROLLBACK_LOCK."
+              exit 1
+            fi
+
+            # Acquire deployment mutex to eliminate cutover/deploy races
+            exec 200>"$LOCK_FILE"
+            if ! flock -n 200; then
+              echo "❌ DEPLOYMENT BLOCKED: Another deployment or manual cutover is currently running!"
+              exit 1
+            fi
+
+            echo "🚀 [1/4] Pulling latest code from GitHub..."
+            cd "$APP_DIR"
+            git fetch origin main
+            git reset --hard origin/main
+
+            echo "📦 [2/4] Updating dependencies and installing package..."
+            .venv/bin/pip install --upgrade pip --quiet
+            .venv/bin/pip install -r requirements.txt --quiet
+            .venv/bin/pip install -e . --quiet
+
+            echo "🗄️ [3/4] Running Alembic database migrations..."
+            .venv/bin/alembic upgrade head
+
+            echo "🔄 [4/4] Restarting USDT Guardian Bot service..."
+            sudo systemctl restart usdt-guardian-bot.service
+
+            echo "✨ Verifying service health..."
+            sleep 3
+            sudo systemctl is-active --quiet usdt-guardian-bot.service && echo "🎉 DEPLOY SUCCESSFUL: usdt-guardian-bot is ACTIVE & RUNNING!" || (echo "❌ FAILED TO START" && sudo journalctl -u usdt-guardian-bot.service -n 25 --no-pager && exit 1)

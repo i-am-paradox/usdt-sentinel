@@ -1,0 +1,25 @@
+[Unit]
+Description=USDT Guardian Pro — Background Blockchain Monitor Worker
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=guardian
+Group=guardian
+WorkingDirectory=/opt/usdt-guardian
+EnvironmentFile=/opt/usdt-guardian/.env
+ExecStart=/opt/usdt-guardian/.venv/bin/python -m apps.worker.main
+Restart=always
+RestartSec=5s
+KillMode=process
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/usdt-guardian
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

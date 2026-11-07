@@ -1,0 +1,174 @@
+name: usdt-guardian-staging
+
+networks:
+  staging_net:
+    driver: bridge
+    internal: false
+
+volumes:
+  staging_postgres_data:
+    driver: local
+  staging_redis_data:
+    driver: local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: guardian_staging_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-guardian_staging_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-guardian_staging_pass_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-usdt_guardian_staging}
+    volumes:
+      - staging_postgres_data:/var/lib/postgresql/data
+    networks:
+      - staging_net
+    ports:
+      - "127.0.0.1:5433:5432" # Bound strictly to loopback on non-default port
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-guardian_staging_user} -d ${POSTGRES_DB:-usdt_guardian_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+
+  redis:
+    image: redis:7-alpine
+    container_name: guardian_staging_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-staging_redis_pass_change_me}"]
+    volumes:
+      - staging_redis_data:/data
+    networks:
+      - staging_net
+    ports:
+      - "127.0.0.1:6380:6379" # Bound strictly to loopback on non-default port
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-staging_redis_pass_change_me}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: guardian_staging_api
+    restart: unless-stopped
+    user: "10001:10001"
+    environment:
+      ENVIRONMENT: staging
+      DEBUG: "false"
+      LOG_LEVEL: INFO
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      SECRET_KEY: ${SECRET_KEY:-staging-secret-key-32-chars-minimum-required}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-guardian_staging_user}:${POSTGRES_PASSWORD:-guardian_staging_pass_change_me}@postgres:5432/${POSTGRES_DB:-usdt_guardian_staging}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-staging_redis_pass_change_me}@redis:6379/0
+      BSC_CHAIN_ID: "56"
+      BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-dataseed.binance.org/}
+      BSC_RPC_SECONDARY: ${BSC_RPC_SECONDARY:-https://bsc-dataseed1.defibit.io/}
+      APPROVED_USDT_CONTRACT: 0x55d398326f99059ff775485246999027b3197955
+      WATCH_RECEIVING_WALLET: ${WATCH_RECEIVING_WALLET:-0x0000000000000000000000000000000000000000}
+      CONFIRMATION_BLOCKS_REQUIRED: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - staging_net
+    ports:
+      - "127.0.0.1:8000:8000" # Expose API solely to loopback for proxying
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: guardian_staging_worker
+    restart: unless-stopped
+    user: "10001:10001"
+    command: ["python", "-m", "apps.worker.main"]
+    environment:
+      ENVIRONMENT: staging
+      DEBUG: "false"
+      LOG_LEVEL: INFO
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-guardian_staging_user}:${POSTGRES_PASSWORD:-guardian_staging_pass_change_me}@postgres:5432/${POSTGRES_DB:-usdt_guardian_staging}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-staging_redis_pass_change_me}@redis:6379/0
+      BSC_CHAIN_ID: "56"
+      BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-dataseed.binance.org/}
+      BSC_RPC_SECONDARY: ${BSC_RPC_SECONDARY:-https://bsc-dataseed1.defibit.io/}
+      APPROVED_USDT_CONTRACT: 0x55d398326f99059ff775485246999027b3197955
+      WATCH_RECEIVING_WALLET: ${WATCH_RECEIVING_WALLET:-0x0000000000000000000000000000000000000000}
+      CONFIRMATION_BLOCKS_REQUIRED: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - staging_net
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  telegram_bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: guardian_staging_telegram_bot
+    restart: unless-stopped
+    user: "10001:10001"
+    command: ["python", "-m", "apps.telegram_bot.main"]
+    environment:
+      ENVIRONMENT: staging
+      DEBUG: "false"
+      LOG_LEVEL: INFO
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:-}
+      TELEGRAM_ADMIN_IDS: ${TELEGRAM_ADMIN_IDS:-}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-guardian_staging_user}:${POSTGRES_PASSWORD:-guardian_staging_pass_change_me}@postgres:5432/${POSTGRES_DB:-usdt_guardian_staging}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-staging_redis_pass_change_me}@redis:6379/0
+      BSC_CHAIN_ID: "56"
+      BSC_RPC_PRIMARY: ${BSC_RPC_PRIMARY:-https://bsc-dataseed.binance.org/}
+      BSC_RPC_SECONDARY: ${BSC_RPC_SECONDARY:-https://bsc-dataseed1.defibit.io/}
+      APPROVED_USDT_CONTRACT: 0x55d398326f99059ff775485246999027b3197955
+      WATCH_RECEIVING_WALLET: ${WATCH_RECEIVING_WALLET:-0x0000000000000000000000000000000000000000}
+      CONFIRMATION_BLOCKS_REQUIRED: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - staging_net
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"

@@ -1,0 +1,63 @@
+# Prometheus Alerting Rules for USDT Guardian Pro (Staging / Production)
+groups:
+  - name: usdt_guardian_security_and_blockchain_alerts
+    rules:
+      - alert: DualRPCDisagreement
+        expr: increase(guardian_rpc_disagreements_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          subsystem: blockchain
+        annotations:
+          summary: "Dual RPC consensus disagreement detected between primary and secondary BSC endpoints"
+          description: "Primary and secondary BSC RPC nodes reported conflicting block hashes, receipt statuses, or finalized states. Automatic scan and payment settlement halted safely."
+
+      - alert: BlockchainReorgDetected
+        expr: increase(guardian_blockchain_reorgs_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          subsystem: blockchain
+        annotations:
+          summary: "Blockchain reorganization detected at transaction block height"
+          description: "Canonical block hash on BSC diverged from receipt block hash. Payment finality denied to prevent double-spend risk."
+
+      - alert: ScanCursorStalled
+        expr: (time() - guardian_last_scan_success_timestamp_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+          subsystem: monitoring
+        annotations:
+          summary: "Wallet monitor scanner cursor has not advanced in over 15 minutes"
+          description: "The background wallet scanner has not successfully processed new finalized blocks for 15+ minutes. Check RPC rate limits and provider connectivity."
+
+      - alert: NotificationOutboxDeadLetters
+        expr: guardian_outbox_dead_letters_count > 0
+        for: 2m
+        labels:
+          severity: warning
+          subsystem: telegram
+        annotations:
+          summary: "Telegram notification outbox contains undeliverable messages"
+          description: "One or more payment alerts exceeded max delivery attempts and were moved to DEAD_LETTER status."
+
+      - alert: DatabasePoolExhaustion
+        expr: guardian_db_pool_available_connections == 0
+        for: 1m
+        labels:
+          severity: critical
+          subsystem: storage
+        annotations:
+          summary: "PostgreSQL connection pool exhausted"
+          description: "No database connections are available for incoming API or worker requests."
+
+      - alert: ServiceHealthProbeFailed
+        expr: probe_success{job="guardian_api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          subsystem: api
+        annotations:
+          summary: "USDT Guardian API /health endpoint failing"
+          description: "Liveness probe for FastAPI service failed for more than 1 minute."
