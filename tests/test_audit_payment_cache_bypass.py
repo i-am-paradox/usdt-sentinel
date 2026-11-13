@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -111,7 +108,9 @@ async def test_advisory_lock_serializes_concurrent_allocations(db_engine, clean_
         nonlocal rejected_count
         async with session_maker() as session:
             limiter = PersistentRateLimiter(session, settings)
-            allowed, lock_id, err_msg = await limiter.acquire_concurrency_lock(user_id=1000 + worker_id)
+            allowed, lock_id, err_msg = await limiter.acquire_concurrency_lock(
+                user_id=1000 + worker_id
+            )
             if allowed and lock_id:
                 acquired_locks.append(str(lock_id))
                 await session.commit()

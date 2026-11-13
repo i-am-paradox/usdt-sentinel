@@ -758,7 +758,8 @@ def determine_public_verdict(final_res: FinalizedVerificationResult) -> str:
         return VERDICT_COUNTERFEIT
 
     if (
-        status in (
+        status
+        in (
             DecisionStatus.NO_SUPPORTED_TOKEN_TRANSFER,
             DecisionStatus.WRONG_RECEIVER,
             DecisionStatus.AMOUNT_MISMATCH,
@@ -767,7 +768,8 @@ def determine_public_verdict(final_res: FinalizedVerificationResult) -> str:
             DecisionStatus.TRANSACTION_NOT_FOUND,
             DecisionStatus.UNVERIFIABLE,
         )
-        or v_res.decision_status in (
+        or v_res.decision_status
+        in (
             DecisionStatus.NO_SUPPORTED_TOKEN_TRANSFER,
             DecisionStatus.WRONG_RECEIVER,
             DecisionStatus.AMOUNT_MISMATCH,
@@ -776,7 +778,8 @@ def determine_public_verdict(final_res: FinalizedVerificationResult) -> str:
             DecisionStatus.TRANSACTION_NOT_FOUND,
             DecisionStatus.UNVERIFIABLE,
         )
-        or v_res.reason_code in (
+        or v_res.reason_code
+        in (
             ReasonCode.NO_SUPPORTED_TOKEN_TRANSFER,
             ReasonCode.WRONG_RECEIVER,
             ReasonCode.AMOUNT_MISMATCH,

@@ -3,7 +3,8 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Code Style: Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![Tests: 352 Passed](https://img.shields.io/badge/tests-352%20passed-brightgreen.svg)]()
+[![CI](https://github.com/i-am-paradox/usdt-sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/i-am-paradox/usdt-sentinel/actions/workflows/ci.yml)
+[![Tests: 352 Passed](https://img.shields.io/badge/tests-352%20passed-brightgreen.svg)](https://github.com/i-am-paradox/usdt-sentinel)
 
 **USDT Sentinel** is a high-assurance, multi-chain USDT transaction verification and wallet monitoring engine engineered for **BNB Smart Chain (BSC)**, **Ethereum (ERC-20)**, and **TRON (TRC-20)**.
 

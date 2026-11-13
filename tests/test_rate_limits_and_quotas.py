@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-from aiogram.types import Message
 import pytest
 import pytest_asyncio
+from aiogram.types import Message
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from guardian.core.config import Settings
 from guardian.domain.networks import SupportedNetwork
-from guardian.security.balance_quota import DAILY_BALANCE_LIMIT, DailyBalanceQuotaService
+from guardian.security.balance_quota import DAILY_BALANCE_LIMIT
 from guardian.security.rate_limiter import PersistentRateLimiter
 from guardian.storage.models import (
     ActiveVerificationLock,
@@ -308,9 +306,7 @@ async def test_network_prompt_zero_quota_consumption(db_engine, clean_db):
         assert "SELECT NETWORK" in str(mock_status_msg.edit_text.call_args)
 
         # Assert ZERO rate limit entries were recorded!
-        rate_entries = (
-            await session.execute(select(func.count(RateLimitEntry.id)))
-        ).scalar() or 0
+        rate_entries = (await session.execute(select(func.count(RateLimitEntry.id)))).scalar() or 0
         assert rate_entries == 0
 
         # Assert ZERO active verification locks were retained!

@@ -11,11 +11,12 @@ Provides:
 from __future__ import annotations
 
 import asyncio
-import enum
 import email.utils
+import enum
 import logging
 import time
-from typing import Any, Callable, Coroutine, TypeVar
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
 
 import httpx
 
@@ -24,9 +25,9 @@ logger = logging.getLogger("guardian.blockchain.resilience")
 T = TypeVar("T")
 
 
-class CircuitState(str, enum.Enum):
-    CLOSED = "CLOSED"      # Normal operation
-    OPEN = "OPEN"          # Provider failing/throttled; fast-fail without calling network
+class CircuitState(enum.StrEnum):
+    CLOSED = "CLOSED"  # Normal operation
+    OPEN = "OPEN"  # Provider failing/throttled; fast-fail without calling network
     HALF_OPEN = "HALF_OPEN"  # Testing provider with probe request
 
 
@@ -62,9 +63,7 @@ class ProviderQueueTimeoutError(ResilienceError):
     def __init__(self, provider_name: str, timeout: float):
         self.provider_name = provider_name
         self.timeout = timeout
-        super().__init__(
-            f"Provider '{provider_name}' queue wait timed out after {timeout:.1f}s"
-        )
+        super().__init__(f"Provider '{provider_name}' queue wait timed out after {timeout:.1f}s")
 
 
 class ProviderRateLimitError(ResilienceError):
@@ -92,7 +91,7 @@ def parse_retry_after(header_value: str | None, default_seconds: float = 1.0) ->
 
     try:
         parsed_tuple = email.utils.parsedate_to_datetime(clean)
-        delta = (parsed_tuple.timestamp() - time.time())
+        delta = parsed_tuple.timestamp() - time.time()
         return max(0.1, delta)
     except Exception:
         return default_seconds
@@ -145,7 +144,11 @@ class ProviderCircuitBreaker:
         """Return remaining backoff in seconds."""
         now = time.monotonic()
         wait_retry = max(0.0, self._retry_after_until - now)
-        wait_recovery = max(0.0, self.recovery_timeout - (now - self._opened_at)) if self._state == CircuitState.OPEN else 0.0
+        wait_recovery = (
+            max(0.0, self.recovery_timeout - (now - self._opened_at))
+            if self._state == CircuitState.OPEN
+            else 0.0
+        )
         return max(wait_retry, wait_recovery)
 
     def record_success(self) -> None:
@@ -308,8 +311,12 @@ class ResilientProviderExecutor:
             if err.response.status_code == 429:
                 retry_header = err.response.headers.get("Retry-After")
                 retry_sec = parse_retry_after(retry_header, default_seconds=1.5)
-                self.circuit_breaker.record_failure(is_rate_limit=True, retry_after_seconds=retry_sec)
-                raise ProviderRateLimitError(self.provider_name, retry_after=retry_sec, message=str(err)) from err
+                self.circuit_breaker.record_failure(
+                    is_rate_limit=True, retry_after_seconds=retry_sec
+                )
+                raise ProviderRateLimitError(
+                    self.provider_name, retry_after=retry_sec, message=str(err)
+                ) from err
             elif err.response.status_code >= 500:
                 self.circuit_breaker.record_failure()
             raise
@@ -317,7 +324,9 @@ class ResilientProviderExecutor:
             err_str = str(err).lower()
             if "429" in err_str or "rate exceeded" in err_str or "allowed_rps" in err_str:
                 self.circuit_breaker.record_failure(is_rate_limit=True, retry_after_seconds=1.5)
-                raise ProviderRateLimitError(self.provider_name, retry_after=1.5, message=str(err)) from err
+                raise ProviderRateLimitError(
+                    self.provider_name, retry_after=1.5, message=str(err)
+                ) from err
             else:
                 self.circuit_breaker.record_failure()
             raise

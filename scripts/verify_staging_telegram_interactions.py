@@ -64,7 +64,9 @@ async def run_telegram_preflight():
 
     # Clean rate limit and lock tables to prevent interference across test runs
     async with session_factory() as session:
-        await session.execute(text("TRUNCATE TABLE rate_limit_entries, active_verification_locks CASCADE;"))
+        await session.execute(
+            text("TRUNCATE TABLE rate_limit_entries, active_verification_locks CASCADE;")
+        )
         await session.commit()
 
     # -------------------------------------------------------------------------
@@ -191,7 +193,9 @@ async def run_telegram_preflight():
         sent_calls_tron = (
             mock_msg_tron.reply.call_args_list or mock_msg_tron.edit_text.call_args_list
         )
-        sent_texts_tron = [str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_tron]
+        sent_texts_tron = [
+            str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_tron
+        ]
         full_output_tron = " ".join(sent_texts_tron)
 
         is_tron_safe = (
@@ -254,7 +258,9 @@ async def run_telegram_preflight():
         sent_calls_wrong = (
             mock_msg_wrong.reply.call_args_list or mock_msg_wrong.edit_text.call_args_list
         )
-        sent_texts_wrong = [str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_wrong]
+        sent_texts_wrong = [
+            str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_wrong
+        ]
         full_output_wrong = " ".join(sent_texts_wrong)
 
         is_not_found = (
@@ -325,14 +331,17 @@ async def run_telegram_preflight():
             state=fsm_ctx_5,
         )
 
-        sent_calls_inc = (
-            mock_msg_inc.reply.call_args_list or mock_msg_inc.edit_text.call_args_list
-        )
-        sent_texts_inc = [str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_inc]
+        sent_calls_inc = mock_msg_inc.reply.call_args_list or mock_msg_inc.edit_text.call_args_list
+        sent_texts_inc = [
+            str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_inc
+        ]
         full_output_inc = " ".join(sent_texts_inc)
 
         is_genuine_bsc = "GENUINE" in full_output_inc and "100" in full_output_inc
-        no_prov_err = "Verification Error: An error occurred querying blockchain providers" not in full_output_inc
+        no_prov_err = (
+            "Verification Error: An error occurred querying blockchain providers"
+            not in full_output_inc
+        )
 
         results.append(
             (
@@ -388,10 +397,14 @@ async def run_telegram_preflight():
         sent_calls_eth_wrong = (
             mock_msg_eth_wrong.reply.call_args_list or mock_msg_eth_wrong.edit_text.call_args_list
         )
-        sent_texts_eth_wrong = [str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_eth_wrong]
+        sent_texts_eth_wrong = [
+            str(c[0][0]) if c[0] else str(c[1].get("text", "")) for c in sent_calls_eth_wrong
+        ]
         full_output_eth_wrong = " ".join(sent_texts_eth_wrong)
 
-        is_not_found_eth = "TRANSACTION NOT FOUND" in full_output_eth_wrong and "Ethereum" in full_output_eth_wrong
+        is_not_found_eth = (
+            "TRANSACTION NOT FOUND" in full_output_eth_wrong and "Ethereum" in full_output_eth_wrong
+        )
 
         results.append(
             (

@@ -1,12 +1,12 @@
 """Regression tests for production bugfix: TelegramBadRequest edit conflict & wrong-network handling."""
 
 from decimal import Decimal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup, Message
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.telegram_bot.handlers.verification import _handle_tx_verification, safe_edit_text
 from guardian.domain.networks import SupportedNetwork
@@ -16,8 +16,12 @@ from guardian.verification.finality import (
     FinalizedEvidence,
     FinalizedVerificationResult,
 )
-from guardian.verification.models import DecisionStatus, DecodedTransfer, ReasonCode, VerificationResult
-from sqlalchemy.ext.asyncio import create_async_engine
+from guardian.verification.models import (
+    DecisionStatus,
+    DecodedTransfer,
+    ReasonCode,
+    VerificationResult,
+)
 
 TEST_DB_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/usdt_guardian_test"
 
@@ -32,6 +36,7 @@ async def db_engine():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
     await engine.dispose()
+
 
 SAMPLE_BSC_TX = "0xf190e810e5e038e330bac2a370435a0f44f2f0ecdf1ddf37efeb55e963cb9e42"
 FOREIGN_TX = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

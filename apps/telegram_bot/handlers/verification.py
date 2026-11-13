@@ -342,7 +342,9 @@ async def _handle_tx_verification(
     if active_network is None:
         active_network = SupportedNetwork.BSC
 
-    rate_limiter = PersistentRateLimiter(db_session, active_settings) if db_session is not None else None
+    rate_limiter = (
+        PersistentRateLimiter(db_session, active_settings) if db_session is not None else None
+    )
     if rate_limiter:
         allowed, rate_err = await rate_limiter.check_and_record_request(
             user_id=sender_id,
@@ -358,9 +360,7 @@ async def _handle_tx_verification(
 
     # Invariant: Payment-specific expectations must evaluate against on-chain evidence
     is_generic_verification = (
-        expected_receiver is None
-        and expected_amount is None
-        and expected_log_index is None
+        expected_receiver is None and expected_amount is None and expected_log_index is None
     )
     if rate_limiter and is_generic_verification:
         cached_payload = await rate_limiter.get_cached_verification(
@@ -468,8 +468,10 @@ async def _handle_tx_verification(
         # Handle transaction not found on the selected network
         is_not_found = (
             (
-                v_res.decision_status in (DecisionStatus.NO_MATCH, DecisionStatus.TRANSACTION_NOT_FOUND)
-                and v_res.reason_code in (
+                v_res.decision_status
+                in (DecisionStatus.NO_MATCH, DecisionStatus.TRANSACTION_NOT_FOUND)
+                and v_res.reason_code
+                in (
                     ReasonCode.TRANSACTION_NOT_FOUND,
                     ReasonCode.RECEIPT_UNAVAILABLE,
                 )
@@ -599,7 +601,8 @@ async def _handle_tx_verification(
             final_res.final_status != DecisionStatus.UNVERIFIABLE
             and v_res.decision_status != DecisionStatus.UNVERIFIABLE
             and v_res.rpc_agreement is True
-            and v_res.reason_code not in (
+            and v_res.reason_code
+            not in (
                 ReasonCode.RPC_UNAVAILABLE,
                 ReasonCode.RPC_CONFLICT,
             )
@@ -1000,13 +1003,15 @@ async def cb_verify_log_index(
                     final_res.final_status != DecisionStatus.UNVERIFIABLE
                     and v_res.decision_status != DecisionStatus.UNVERIFIABLE
                     and v_res.rpc_agreement is True
-                    and v_res.reason_code not in (
+                    and v_res.reason_code
+                    not in (
                         ReasonCode.RPC_UNAVAILABLE,
                         ReasonCode.RPC_CONFLICT,
                     )
                     and (
                         not final_res.finality_evidence
-                        or final_res.finality_evidence.verification_status != FinalityStatus.UNVERIFIABLE
+                        or final_res.finality_evidence.verification_status
+                        != FinalityStatus.UNVERIFIABLE
                     )
                 )
                 if is_conclusive_success:

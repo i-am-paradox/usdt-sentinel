@@ -369,10 +369,7 @@ async def run_tests():
                 "PRE-07A-AUTH-PERMISSIONS",
                 "PostgreSQL Telegram RBAC & Public Access Control",
                 is_owner and is_public_allowed and blocked_owner_cmd,
-                (
-                    f"Owner={owner_role}, Public={is_public_allowed}, "
-                    f"Blocked={blocked_owner_cmd}"
-                ),
+                (f"Owner={owner_role}, Public={is_public_allowed}, Blocked={blocked_owner_cmd}"),
             )
         except Exception as e:
             record_result(

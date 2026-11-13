@@ -21,11 +21,6 @@ from guardian.blockchain.adapters.base import (
 from guardian.blockchain.balance import BalanceResult
 from guardian.blockchain.models import ProviderCheckResult, ProviderHealthState, ProviderId
 from guardian.blockchain.resilience import (
-    CircuitBreakerOpenError,
-    ProviderBudgetLimiter,
-    ProviderCircuitBreaker,
-    ProviderQueueFullError,
-    ProviderQueueTimeoutError,
     ProviderRateLimitError,
     ResilientProviderExecutor,
     parse_retry_after,
@@ -243,6 +238,7 @@ class TronAdapter(NetworkAdapter):
         tx_hash: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Fetch transaction info and transaction body through a provider's resilient executor."""
+
         async def _call_info() -> dict[str, Any]:
             return await self._api_call(
                 client,
@@ -277,9 +273,7 @@ class TronAdapter(NetworkAdapter):
         norm_prim = self._primary_url.strip().rstrip("/").lower()
         norm_sec = self._secondary_url.strip().rstrip("/").lower()
         is_independent_secondary = bool(
-            self._secondary_url
-            and self._client_secondary
-            and (norm_sec != norm_prim)
+            self._secondary_url and self._client_secondary and (norm_sec != norm_prim)
         )
 
         try:
@@ -452,7 +446,7 @@ class TronAdapter(NetworkAdapter):
         """Verify contract, topic, and data equivalence between TRON provider transaction logs."""
         if len(logs_a) != len(logs_b):
             return False
-        for la, lb in zip(logs_a, logs_b):
+        for la, lb in zip(logs_a, logs_b, strict=True):
             addr_a = str(la.get("address", "")).lower()
             addr_b = str(lb.get("address", "")).lower()
             if addr_a != addr_b:
@@ -672,9 +666,7 @@ class TronAdapter(NetworkAdapter):
         norm_prim = self._primary_url.strip().rstrip("/").lower()
         norm_sec = self._secondary_url.strip().rstrip("/").lower()
         is_independent_secondary = bool(
-            self._secondary_url
-            and self._client_secondary
-            and (norm_sec != norm_prim)
+            self._secondary_url and self._client_secondary and (norm_sec != norm_prim)
         )
 
         if not is_independent_secondary:
@@ -771,7 +763,9 @@ class TronAdapter(NetworkAdapter):
             "algorithm": TRON_FINALITY_ALGORITHM_VERSION,
             "initial_source": initial_source,
             "consensus_agreement": rpc_agreement,
-            "consensus_failure_reason": str(consensus_failure_reason) if consensus_failure_reason else None,
+            "consensus_failure_reason": str(consensus_failure_reason)
+            if consensus_failure_reason
+            else None,
         }
 
         fallback_sender = None
@@ -784,9 +778,15 @@ class TronAdapter(NetworkAdapter):
                 raw_owner = val_dict.get("owner_address")
                 raw_to = val_dict.get("to_address") or val_dict.get("contract_address")
                 if raw_owner and isinstance(raw_owner, str):
-                    fallback_sender = tron_hex_to_base58(raw_owner) if not raw_owner.startswith("T") else raw_owner
+                    fallback_sender = (
+                        tron_hex_to_base58(raw_owner)
+                        if not raw_owner.startswith("T")
+                        else raw_owner
+                    )
                 if raw_to and isinstance(raw_to, str):
-                    fallback_receiver = tron_hex_to_base58(raw_to) if not raw_to.startswith("T") else raw_to
+                    fallback_receiver = (
+                        tron_hex_to_base58(raw_to) if not raw_to.startswith("T") else raw_to
+                    )
 
         v_res = VerificationResult(
             decision_status=d_status,

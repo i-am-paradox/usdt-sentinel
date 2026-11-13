@@ -791,9 +791,7 @@ async def test_tron_adapter_dual_provider_log_mismatch_fails_consensus():
 @pytest.mark.asyncio
 async def test_ethereum_adapter_missing_secondary_fails_closed():
     """Verify Ethereum fails closed when secondary RPC is missing, forbidding single-provider GENUINE."""
-    settings = _get_multichain_test_settings().model_copy(
-        update={"ETH_RPC_SECONDARY": ""}
-    )
+    settings = _get_multichain_test_settings().model_copy(update={"ETH_RPC_SECONDARY": ""})
     adapter = EthereumAdapter(settings=settings)
 
     transfer_topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -957,7 +955,9 @@ async def test_ethereum_adapter_unavailable_secondary_fails_closed():
         return resp
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary)
-    adapter._client_secondary.post = AsyncMock(side_effect=httpx.ConnectTimeout("Secondary timeout"))
+    adapter._client_secondary.post = AsyncMock(
+        side_effect=httpx.ConnectTimeout("Secondary timeout")
+    )
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_EVM_TX,
@@ -973,9 +973,7 @@ async def test_ethereum_adapter_unavailable_secondary_fails_closed():
 @pytest.mark.asyncio
 async def test_tron_adapter_missing_secondary_fails_closed():
     """Verify TRON fails closed when secondary API is missing, forbidding single-provider GENUINE."""
-    settings = _get_multichain_test_settings().model_copy(
-        update={"TRON_API_SECONDARY": ""}
-    )
+    settings = _get_multichain_test_settings().model_copy(update={"TRON_API_SECONDARY": ""})
     adapter = TronAdapter(settings=settings)
 
     transfer_topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -1382,4 +1380,3 @@ async def test_tron_adapter_initial_resilience_429_failover_with_consensus_faile
     assert res.final_status == DecisionStatus.UNVERIFIABLE
     assert res.final_reason_code == ReasonCode.RPC_UNAVAILABLE
     assert res.is_finalized is False
-

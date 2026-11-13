@@ -2948,8 +2948,8 @@ wheels = [
 ]
 
 [[package]]
-name = "usdt-guardian-pro"
-version = "0.1.0"
+name = "usdt-sentinel"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiogram" },

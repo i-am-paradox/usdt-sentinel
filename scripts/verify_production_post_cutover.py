@@ -51,9 +51,7 @@ async def run_post_cutover_verification():
     logger.info("Starting Post-Cutover Production Verification...")
 
     # 1. Systemd Service Status
-    res = subprocess.run(
-        ["sudo", "systemctl", "is-active", "--quiet", "usdt-guardian-bot.service"]
-    )
+    res = subprocess.run(["sudo", "systemctl", "is-active", "--quiet", "usdt-guardian-bot.service"])
     record(
         "POST-01-SERVICE-HEALTH",
         "Production Bot Service Active",

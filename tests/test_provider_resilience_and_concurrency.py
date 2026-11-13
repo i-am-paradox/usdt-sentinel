@@ -9,10 +9,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
-from decimal import Decimal
-import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -22,27 +19,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from guardian.blockchain.adapters.tron import TronAdapter
 from guardian.blockchain.resilience import (
-    CircuitBreakerOpenError,
     CircuitState,
     ProviderBudgetLimiter,
     ProviderCircuitBreaker,
     ProviderQueueFullError,
-    ProviderQueueTimeoutError,
-    ProviderRateLimitError,
-    ResilientProviderExecutor,
     parse_retry_after,
 )
 from guardian.core.config import Settings
-from guardian.domain.networks import SupportedNetwork
 from guardian.security.rate_limiter import PersistentRateLimiter
 from guardian.storage.models import Base, RateLimitEntry, TelegramUserRole
-from guardian.verification.finality import (
-    FinalityStatus,
-    FinalizedEvidence,
-    FinalizedVerificationResult,
-    generate_evidence_digest,
-)
-from guardian.verification.models import DecisionStatus, ReasonCode, VerificationResult
+from guardian.verification.models import DecisionStatus
 
 TEST_DB_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/usdt_guardian_test"
 
@@ -88,6 +74,7 @@ def test_settings() -> Settings:
 # 1. RESILIENCE COMPONENT UNIT TESTS
 # =============================================================================
 
+
 def test_retry_after_parser():
     """Verify Retry-After parser handles delta seconds and fallback."""
     assert parse_retry_after("2", default_seconds=1.0) == 2.0
@@ -99,7 +86,9 @@ def test_retry_after_parser():
 @pytest.mark.asyncio
 async def test_circuit_breaker_state_transitions():
     """Verify circuit breaker trips on 429 / repeated failures and probes in HALF_OPEN."""
-    cb = ProviderCircuitBreaker(provider_name="test_tron", failure_threshold=2, recovery_timeout=0.2)
+    cb = ProviderCircuitBreaker(
+        provider_name="test_tron", failure_threshold=2, recovery_timeout=0.2
+    )
     assert cb.can_execute() is True
     assert cb.state == CircuitState.CLOSED
 
@@ -152,6 +141,7 @@ async def test_bounded_queue_rejection_when_full():
 # =============================================================================
 # 2. STRICT DUAL-RPC CONSENSUS GUARANTEES
 # =============================================================================
+
 
 @pytest.mark.asyncio
 async def test_single_provider_fallback_never_treated_as_consensus(test_settings):
@@ -213,7 +203,9 @@ async def test_single_provider_fallback_never_treated_as_consensus(test_settings
     async def secondary_fail(*args, **kwargs):
         res = MagicMock(spec=httpx.Response)
         res.status_code = 500
-        res.raise_for_status = MagicMock(side_effect=httpx.HTTPStatusError("RPC down", request=MagicMock(), response=res))
+        res.raise_for_status = MagicMock(
+            side_effect=httpx.HTTPStatusError("RPC down", request=MagicMock(), response=res)
+        )
         return res
 
     mock_client_secondary.post = AsyncMock(side_effect=secondary_fail)
@@ -232,8 +224,11 @@ async def test_single_provider_fallback_never_treated_as_consensus(test_settings
 # 3. DAILY QUOTA ACCOUNTING VS. MINUTE ABUSE PROTECTION
 # =============================================================================
 
+
 @pytest.mark.asyncio
-async def test_failed_and_inconclusive_calls_preserve_daily_quota(db_engine, clean_db, test_settings):
+async def test_failed_and_inconclusive_calls_preserve_daily_quota(
+    db_engine, clean_db, test_settings
+):
     """Verify that failed/inconclusive RPC calls:
 
     1. Increment minute-level abuse throttle (security active).
@@ -246,26 +241,38 @@ async def test_failed_and_inconclusive_calls_preserve_daily_quota(db_engine, cle
         limiter = PersistentRateLimiter(session, test_settings)
 
         # 1. First request arrives: minute abuse throttle recorded
-        allowed, _ = await limiter.check_and_record_request(user_id=user_id, user_role=TelegramUserRole.PUBLIC)
+        allowed, _ = await limiter.check_and_record_request(
+            user_id=user_id, user_role=TelegramUserRole.PUBLIC
+        )
         assert allowed is True
 
         # Check entries in DB
-        stmt = select(func.count()).select_from(RateLimitEntry).where(RateLimitEntry.identifier == f"user:{user_id}")
+        stmt = (
+            select(func.count())
+            .select_from(RateLimitEntry)
+            .where(RateLimitEntry.identifier == f"user:{user_id}")
+        )
         count = (await session.execute(stmt)).scalar_one()
         assert count == 1  # 1 minute throttle entry
 
         # 2. Simulate RPC Failure / Unverifiable result:
         # We do NOT call record_successful_verification()
         # Verify daily quota remains 0!
-        stmt_day = select(func.count()).select_from(RateLimitEntry).where(
-            RateLimitEntry.identifier == f"user:{user_id}",
-            RateLimitEntry.scope == "day",
+        stmt_day = (
+            select(func.count())
+            .select_from(RateLimitEntry)
+            .where(
+                RateLimitEntry.identifier == f"user:{user_id}",
+                RateLimitEntry.scope == "day",
+            )
         )
         daily_used = (await session.execute(stmt_day)).scalar_one()
         assert daily_used == 0
 
         # 3. Simulate second request (same user):
-        allowed2, _ = await limiter.check_and_record_request(user_id=user_id, user_role=TelegramUserRole.PUBLIC)
+        allowed2, _ = await limiter.check_and_record_request(
+            user_id=user_id, user_role=TelegramUserRole.PUBLIC
+        )
         assert allowed2 is True
 
         # 4. Conclusive genuine result -> record_successful_verification() called
@@ -280,6 +287,7 @@ async def test_failed_and_inconclusive_calls_preserve_daily_quota(db_engine, cle
 # 4. CONCURRENT USER SIMULATIONS (10, 30, and 60 Users)
 # =============================================================================
 
+
 @pytest.mark.asyncio
 async def test_simulation_10_concurrent_users(db_engine, clean_db, test_settings):
     """Simulate 10 distinct users querying concurrently."""
@@ -290,7 +298,9 @@ async def test_simulation_10_concurrent_users(db_engine, clean_db, test_settings
         async with session_maker() as session:
             limiter = PersistentRateLimiter(session, test_settings)
             # Step A: Request check (minute throttle)
-            allowed, _ = await limiter.check_and_record_request(user_id=uid, user_role=TelegramUserRole.PUBLIC)
+            allowed, _ = await limiter.check_and_record_request(
+                user_id=uid, user_role=TelegramUserRole.PUBLIC
+            )
             if not allowed:
                 return "THROTTLED"
 
@@ -336,7 +346,9 @@ async def test_simulation_30_concurrent_users(db_engine, clean_db, test_settings
     async def user_workflow(uid: int):
         async with session_maker() as session:
             limiter = PersistentRateLimiter(session, test_settings)
-            allowed, _ = await limiter.check_and_record_request(user_id=uid, user_role=TelegramUserRole.PUBLIC)
+            allowed, _ = await limiter.check_and_record_request(
+                user_id=uid, user_role=TelegramUserRole.PUBLIC
+            )
             if not allowed:
                 return "THROTTLED"
 
@@ -371,7 +383,9 @@ async def test_simulation_60_concurrent_users(db_engine, clean_db, test_settings
     async def user_workflow(uid: int):
         async with session_maker() as session:
             limiter = PersistentRateLimiter(session, test_settings)
-            allowed, err = await limiter.check_and_record_request(user_id=uid, user_role=TelegramUserRole.PUBLIC)
+            allowed, err = await limiter.check_and_record_request(
+                user_id=uid, user_role=TelegramUserRole.PUBLIC
+            )
             if not allowed:
                 return f"REJECTED_{err}"
 

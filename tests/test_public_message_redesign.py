@@ -479,4 +479,3 @@ def test_no_supported_usdt_transfer_never_pending_and_shows_notice():
     assert "📤 <b>Sender:</b> <code>0x1234...7890</code>" in msg
     assert "📥 <b>Receiver:</b> <code>0x0987...4321</code>" in msg
     assert "⚠️ <b>Notice:</b> No USDT transfer found in this transaction." in msg
-

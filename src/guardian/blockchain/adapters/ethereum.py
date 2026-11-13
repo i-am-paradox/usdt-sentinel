@@ -249,7 +249,7 @@ class EthereumAdapter(NetworkAdapter):
         """Verify byte-for-byte topic and data equivalence across dual-provider receipts."""
         if len(logs_a) != len(logs_b):
             return False
-        for la, lb in zip(logs_a, logs_b):
+        for la, lb in zip(logs_a, logs_b, strict=True):
             if str(la.get("address", "")).lower() != str(lb.get("address", "")).lower():
                 return False
             topics_a = [str(t).lower() for t in la.get("topics", [])]
@@ -465,9 +465,7 @@ class EthereumAdapter(NetworkAdapter):
         norm_prim = self._primary_url.strip().rstrip("/").lower()
         norm_sec = self._secondary_url.strip().rstrip("/").lower()
         is_independent_secondary = bool(
-            self._secondary_url
-            and self._client_secondary
-            and (norm_sec != norm_prim)
+            self._secondary_url and self._client_secondary and (norm_sec != norm_prim)
         )
         if not is_independent_secondary:
             logger.warning(
@@ -496,7 +494,9 @@ class EthereumAdapter(NetworkAdapter):
                         b_status != status_val
                         or b_block != tx_block_num
                         or (b_hash and tx_block_hash and b_hash.lower() != tx_block_hash.lower())
-                        or not self._compare_receipt_logs(receipt.get("logs", []), rec_b.get("logs", []))
+                        or not self._compare_receipt_logs(
+                            receipt.get("logs", []), rec_b.get("logs", [])
+                        )
                     ):
                         logger.warning(
                             "Ethereum provider consensus mismatch for %s: "
@@ -535,7 +535,9 @@ class EthereumAdapter(NetworkAdapter):
             "finality_status": str(f_status),
             "algorithm": ETH_FINALITY_ALGORITHM_VERSION,
             "consensus_verified": rpc_agreement,
-            "consensus_failure_reason": str(consensus_failure_reason) if consensus_failure_reason else None,
+            "consensus_failure_reason": str(consensus_failure_reason)
+            if consensus_failure_reason
+            else None,
         }
 
         tx_from = receipt.get("from")
