@@ -22,6 +22,21 @@ jobs:
       matrix:
         python-version: ["3.12"]
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: usdt_guardian_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -54,5 +69,8 @@ jobs:
           uv run python -m compileall src apps
 
       - name: Run Test Suite (352 Tests)
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/usdt_guardian_test
+          DATABASE_SYNC_URL: postgresql://postgres:postgres@localhost:5432/usdt_guardian_test
         run: |
           uv run pytest -v --tb=short
