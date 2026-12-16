@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -19,7 +21,12 @@ from guardian.blockchain.adapters.base import (
     TransactionLookupResult,
 )
 from guardian.blockchain.balance import BalanceResult
-from guardian.blockchain.models import ProviderCheckResult, ProviderHealthState, ProviderId
+from guardian.blockchain.models import (
+    ProviderCheckResult,
+    ProviderHealthState,
+    ProviderId,
+    sanitize_rpc_url,
+)
 from guardian.blockchain.resilience import (
     ProviderRateLimitError,
     ResilientProviderExecutor,
@@ -164,12 +171,18 @@ class TronAdapter(NetworkAdapter):
     ) -> dict[str, Any]:
         """Execute a TRON JSON HTTP API call with standard error handling."""
         url = f"{base_url}/{path.lstrip('/')}"
+        safe_url = sanitize_rpc_url(url)
         headers: dict[str, str] = {
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
         api_key = getattr(self.settings, "TRON_PRO_API_KEY", None)
-        if api_key and isinstance(api_key, str):
+        host = (urlsplit(base_url).hostname or "").lower()
+        if (
+            api_key
+            and isinstance(api_key, str)
+            and (host == "trongrid.io" or host.endswith(".trongrid.io"))
+        ):
             headers["TRON-PRO-API-KEY"] = api_key
 
         if payload is not None:
@@ -180,21 +193,21 @@ class TronAdapter(NetworkAdapter):
         if res.status_code == 429:
             retry_header = res.headers.get("Retry-After")
             retry_sec = parse_retry_after(retry_header, default_seconds=1.5)
-            msg = f"TRON API rate limit exceeded (HTTP 429) from {url}"
+            msg = f"TRON API rate limit exceeded (HTTP 429) from {safe_url}"
             raise ProviderRateLimitError(provider_name="tron", retry_after=retry_sec, message=msg)
 
         res.raise_for_status()
         data = res.json()
         if not isinstance(data, dict):
-            msg = f"Unexpected non-dict response from {url}: {data}"
+            msg = f"Unexpected non-dict response from {safe_url}: {data}"
             raise RuntimeError(msg)
         if "Error" in data:
             err_str = str(data.get("Error"))
             if "rate exceeded" in err_str or "allowed_rps" in err_str:
-                msg = f"TRON API rate limit exceeded (allowed_rps) from {url}: {err_str}"
+                msg = f"TRON API rate limit exceeded (allowed_rps) from {safe_url}: {err_str}"
                 raise ProviderRateLimitError(provider_name="tron", retry_after=1.5, message=msg)
             else:
-                msg = f"TRON API error from {url}: {err_str}"
+                msg = f"TRON API error from {safe_url}: {err_str}"
                 raise RuntimeError(msg)
         return data
 
@@ -218,7 +231,7 @@ class TronAdapter(NetworkAdapter):
                 logger.info(
                     "Primary TRON API failed (%s), failing over to resilient secondary provider (%s)",
                     primary_err,
-                    self._secondary_url,
+                    sanitize_rpc_url(self._secondary_url),
                 )
                 return await self._executor_secondary.execute(
                     lambda: self._api_call(
@@ -294,7 +307,7 @@ class TronAdapter(NetworkAdapter):
                 logger.info(
                     "Failing over initial TRON query for %s to secondary provider (%s)",
                     tx_hash,
-                    self._secondary_url,
+                    sanitize_rpc_url(self._secondary_url),
                 )
                 try:
                     info, tx_obj = await self._fetch_tx_info_and_body(
@@ -375,6 +388,14 @@ class TronAdapter(NetworkAdapter):
                 detail=str(err),
             )
 
+    @staticmethod
+    def _normalize_tron_log_address(raw_addr: Any) -> str:
+        """Normalize TRON log emitter hex address (strip 0x, ensure 41 prefix on 20-byte hex)."""
+        addr = str(raw_addr or "").strip().lower().removeprefix("0x")
+        if len(addr) == 40:
+            return "41" + addr
+        return addr
+
     def _decode_tron_transfers(
         self, info: dict[str, Any]
     ) -> tuple[list[DecodedTransfer], int, int]:
@@ -383,9 +404,11 @@ class TronAdapter(NetworkAdapter):
         Returns:
             (eligible_transfers, unapproved_transfers_count, zero_count)
         """
-        raw_logs = info.get("log", [])
+        raw_logs_field = info.get("log")
+        raw_logs = raw_logs_field if isinstance(raw_logs_field, list) else []
         clean_tx = str(info.get("id", ""))
-        tx_block_num = int(info.get("blockNumber", 0))
+        raw_blk = info.get("blockNumber", 0)
+        tx_block_num = raw_blk if isinstance(raw_blk, int) and not isinstance(raw_blk, bool) else 0
 
         canonical_contract_hex = TRON_USDT_CONTRACT_HEX.lower()
         t0_hex = TRON_TRANSFER_TOPIC0_HEX.lower()
@@ -395,31 +418,38 @@ class TronAdapter(NetworkAdapter):
         zero_count = 0
 
         for idx, log_item in enumerate(raw_logs):
-            emitter_raw = str(log_item.get("address", "")).lower()
-            if len(emitter_raw) == 40 and not emitter_raw.startswith("41"):
-                emitter_hex = "41" + emitter_raw
-            else:
-                emitter_hex = emitter_raw
+            if not isinstance(log_item, dict):
+                continue
+            emitter_hex = self._normalize_tron_log_address(log_item.get("address", ""))
 
-            topics = log_item.get("topics", [])
+            topics = log_item.get("topics") or []
             data_hex = str(log_item.get("data", ""))
 
             if topics:
-                top0 = str(topics[0]).lower().removeprefix("0x")
+                top0 = str(topics[0]).strip().lower().removeprefix("0x")
                 if top0 == t0_hex:
                     if emitter_hex != canonical_contract_hex:
                         unapproved_transfers_count += 1
                         continue
 
                     if len(topics) >= 3:
-                        sender_raw = str(topics[1])[-40:]
-                        receiver_raw = str(topics[2])[-40:]
+                        sender_raw = str(topics[1]).strip().removeprefix("0x")[-40:]
+                        receiver_raw = str(topics[2]).strip().removeprefix("0x")[-40:]
+                        clean_data = data_hex.strip().removeprefix("0x")
 
-                        sender_b58 = tron_hex_to_base58("41" + sender_raw)
-                        receiver_b58 = tron_hex_to_base58("41" + receiver_raw)
+                        try:
+                            sender_b58 = tron_hex_to_base58("41" + sender_raw)
+                            receiver_b58 = tron_hex_to_base58("41" + receiver_raw)
+                            raw_val = int(clean_data, 16) if clean_data else 0
+                        except ValueError as err:
+                            logger.warning(
+                                "Skipping malformed TRC-20 Transfer log #%d in %s: %s",
+                                idx,
+                                clean_tx,
+                                err,
+                            )
+                            continue
 
-                        clean_data = data_hex.removeprefix("0x")
-                        raw_val = int(clean_data, 16) if clean_data else 0
                         if raw_val == 0:
                             zero_count += 1
                             continue
@@ -441,22 +471,22 @@ class TronAdapter(NetworkAdapter):
 
         return eligible_transfers, unapproved_transfers_count, zero_count
 
-    @staticmethod
-    def _compare_tron_logs(logs_a: list[dict[str, Any]], logs_b: list[dict[str, Any]]) -> bool:
+    @classmethod
+    def _compare_tron_logs(cls, logs_a: list[dict[str, Any]], logs_b: list[dict[str, Any]]) -> bool:
         """Verify contract, topic, and data equivalence between TRON provider transaction logs."""
         if len(logs_a) != len(logs_b):
             return False
         for la, lb in zip(logs_a, logs_b, strict=True):
-            addr_a = str(la.get("address", "")).lower()
-            addr_b = str(lb.get("address", "")).lower()
-            if addr_a != addr_b:
+            if cls._normalize_tron_log_address(
+                la.get("address", "")
+            ) != cls._normalize_tron_log_address(lb.get("address", "")):
                 return False
-            topics_a = [str(t).lower() for t in la.get("topics", [])]
-            topics_b = [str(t).lower() for t in lb.get("topics", [])]
+            topics_a = [str(t).strip().lower().removeprefix("0x") for t in (la.get("topics") or [])]
+            topics_b = [str(t).strip().lower().removeprefix("0x") for t in (lb.get("topics") or [])]
             if topics_a != topics_b:
                 return False
-            data_a = str(la.get("data", "")).lower()
-            data_b = str(lb.get("data", "")).lower()
+            data_a = str(la.get("data", "")).strip().lower().removeprefix("0x")
+            data_b = str(lb.get("data", "")).strip().lower().removeprefix("0x")
             if data_a != data_b:
                 return False
         return True
@@ -522,7 +552,7 @@ class TronAdapter(NetworkAdapter):
                 )
 
         tx_block_num = info.get("blockNumber")
-        if not isinstance(tx_block_num, int):
+        if not isinstance(tx_block_num, int) or isinstance(tx_block_num, bool):
             # Transaction is in broadcast/pending mempool state
             v_res = VerificationResult(
                 decision_status=DecisionStatus.PENDING,
@@ -538,11 +568,12 @@ class TronAdapter(NetworkAdapter):
             )
             return FinalizedVerificationResult(verification_result=v_res, finality_evidence=f_evi)
 
-        receipt = info.get("receipt", {})
+        raw_receipt = info.get("receipt")
+        receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
         receipt_result = receipt.get("result", "SUCCESS")  # TRON omits result when SUCCESS
         contract_ret = ""
-        ret_list = tx_obj.get("ret", [])
-        if ret_list and isinstance(ret_list, list) and len(ret_list) > 0:
+        ret_list = tx_obj.get("ret") if isinstance(tx_obj, dict) else None
+        if isinstance(ret_list, list) and len(ret_list) > 0 and isinstance(ret_list[0], dict):
             contract_ret = ret_list[0].get("contractRet", "SUCCESS")
 
         is_execution_success = (receipt_result == "SUCCESS") and (contract_ret in ("SUCCESS", ""))
@@ -632,19 +663,32 @@ class TronAdapter(NetworkAdapter):
         except Exception as err:
             logger.warning("Failed querying TRON solidity node headers: %s", err)
 
-        if not solidified_head or not fullnode_head:
+        head_header = fullnode_head.get("block_header") if isinstance(fullnode_head, dict) else None
+        head_raw = head_header.get("raw_data") if isinstance(head_header, dict) else None
+        head_num = head_raw.get("number") if isinstance(head_raw, dict) else None
+
+        sol_header = (
+            solidified_head.get("block_header") if isinstance(solidified_head, dict) else None
+        )
+        sol_raw = sol_header.get("raw_data") if isinstance(sol_header, dict) else None
+        solidified_num = sol_raw.get("number") if isinstance(sol_raw, dict) else None
+
+        if (
+            not isinstance(head_num, int)
+            or isinstance(head_num, bool)
+            or head_num <= 0
+            or not isinstance(solidified_num, int)
+            or isinstance(solidified_num, bool)
+            or solidified_num <= 0
+        ):
             f_status = FinalityStatus.UNVERIFIABLE
             confs = 0
             solidified_num = None
             solidified_hash = None
         else:
-            head_num = fullnode_head.get("block_header", {}).get("raw_data", {}).get("number", 0)
-            solidified_num = (
-                solidified_head.get("block_header", {}).get("raw_data", {}).get("number", 0)
-            )
             solidified_hash = str(solidified_head.get("blockID", ""))
 
-            confs = max(0, head_num - tx_block_num + 1) if head_num else 0
+            confs = max(0, head_num - tx_block_num + 1)
 
             # Verified presence in Solidity node
             is_in_solidity = bool(
@@ -653,8 +697,6 @@ class TronAdapter(NetworkAdapter):
 
             if is_in_solidity and (tx_block_num <= solidified_num):
                 f_status = FinalityStatus.FINALIZED
-            elif tx_block_num > solidified_num:
-                f_status = FinalityStatus.AWAITING_FINALITY
             else:
                 f_status = FinalityStatus.AWAITING_FINALITY
 
@@ -707,17 +749,20 @@ class TronAdapter(NetworkAdapter):
                 if not sec_info or ("id" not in sec_info and "blockNumber" not in sec_info):
                     logger.warning(
                         "Consensus TRON provider (%s) missing transaction %s",
-                        consensus_url,
+                        sanitize_rpc_url(consensus_url),
                         clean_tx,
                     )
                     rpc_agreement = False
                     consensus_failure_reason = ReasonCode.RPC_UNAVAILABLE
                 else:
                     sec_blk = sec_info.get("blockNumber")
-                    sec_receipt = sec_info.get("receipt", {})
+                    raw_sec_receipt = sec_info.get("receipt")
+                    sec_receipt = raw_sec_receipt if isinstance(raw_sec_receipt, dict) else {}
                     sec_receipt_res = sec_receipt.get("result", "SUCCESS")
-                    sec_logs = sec_info.get("log", [])
-                    prim_logs = info.get("log", [])
+                    raw_sec_logs = sec_info.get("log")
+                    sec_logs = raw_sec_logs if isinstance(raw_sec_logs, list) else []
+                    raw_prim_logs = info.get("log")
+                    prim_logs = raw_prim_logs if isinstance(raw_prim_logs, list) else []
                     if (
                         sec_blk != tx_block_num
                         or sec_receipt_res != receipt_result
@@ -739,7 +784,7 @@ class TronAdapter(NetworkAdapter):
             except Exception as err:
                 logger.warning(
                     "Consensus TRON provider (%s) verification check failed: %s",
-                    consensus_url,
+                    sanitize_rpc_url(consensus_url),
                     err,
                 )
                 rpc_agreement = False
@@ -771,22 +816,34 @@ class TronAdapter(NetworkAdapter):
         fallback_sender = None
         fallback_receiver = None
         if tx_obj and isinstance(tx_obj, dict):
-            raw_data = tx_obj.get("raw_data", {})
-            contract_list = raw_data.get("contract", [])
-            if contract_list and isinstance(contract_list, list):
-                val_dict = contract_list[0].get("parameter", {}).get("value", {})
-                raw_owner = val_dict.get("owner_address")
-                raw_to = val_dict.get("to_address") or val_dict.get("contract_address")
-                if raw_owner and isinstance(raw_owner, str):
-                    fallback_sender = (
-                        tron_hex_to_base58(raw_owner)
-                        if not raw_owner.startswith("T")
-                        else raw_owner
-                    )
-                if raw_to and isinstance(raw_to, str):
-                    fallback_receiver = (
-                        tron_hex_to_base58(raw_to) if not raw_to.startswith("T") else raw_to
-                    )
+            raw_data = tx_obj.get("raw_data")
+            contract_list = raw_data.get("contract") if isinstance(raw_data, dict) else None
+            if (
+                isinstance(contract_list, list)
+                and len(contract_list) > 0
+                and isinstance(contract_list[0], dict)
+            ):
+                param = contract_list[0].get("parameter")
+                val_dict = param.get("value") if isinstance(param, dict) else None
+                if isinstance(val_dict, dict):
+                    raw_owner = val_dict.get("owner_address")
+                    raw_to = val_dict.get("to_address") or val_dict.get("contract_address")
+                    if raw_owner and isinstance(raw_owner, str):
+                        if raw_owner.startswith("T"):
+                            fallback_sender = raw_owner
+                        else:
+                            try:
+                                fallback_sender = tron_hex_to_base58(raw_owner)
+                            except ValueError:
+                                fallback_sender = None
+                    if raw_to and isinstance(raw_to, str):
+                        if raw_to.startswith("T"):
+                            fallback_receiver = raw_to
+                        else:
+                            try:
+                                fallback_receiver = tron_hex_to_base58(raw_to)
+                            except ValueError:
+                                fallback_receiver = None
 
         v_res = VerificationResult(
             decision_status=d_status,
@@ -873,28 +930,31 @@ class TronAdapter(NetworkAdapter):
 
     async def health_check(self) -> ProviderCheckResult:
         """Check availability and response time of primary TRON API."""
-        start = asyncio.get_event_loop().time()
+        start = time.monotonic()
+        safe_endpoint = sanitize_rpc_url(self._primary_url)
         try:
             res = await self._api_call(
                 self._client_primary,
                 self._primary_url,
                 "/wallet/getnowblock",
             )
-            latency = (asyncio.get_event_loop().time() - start) * 1000
-            blk = res.get("block_header", {}).get("raw_data", {}).get("number", 0)
+            latency = (time.monotonic() - start) * 1000
+            blk_header = res.get("block_header") if isinstance(res, dict) else None
+            blk_raw = blk_header.get("raw_data") if isinstance(blk_header, dict) else None
+            blk = blk_raw.get("number", 0) if isinstance(blk_raw, dict) else 0
             return ProviderCheckResult(
                 provider_id=ProviderId.PRIMARY,
                 health_state=ProviderHealthState.HEALTHY,
-                endpoint=self._primary_url,
+                endpoint=safe_endpoint,
                 block_height=blk,
                 latency_ms=round(latency, 2),
             )
         except Exception as err:
-            latency = (asyncio.get_event_loop().time() - start) * 1000
+            latency = (time.monotonic() - start) * 1000
             return ProviderCheckResult(
                 provider_id=ProviderId.PRIMARY,
                 health_state=ProviderHealthState.UNAVAILABLE,
-                endpoint=self._primary_url,
+                endpoint=safe_endpoint,
                 latency_ms=round(latency, 2),
                 error_code=str(err),
             )
