@@ -335,8 +335,19 @@ async def test_tron_adapter_verification_genuine():
             resp.json.return_value = {}
         return resp
 
+    async def mock_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "block_header": {"raw_data": {"number": 60_000_100}},
+            "blockID": "0000000003938760" + "00" * 24,
+        }
+        return resp
+
     adapter._client_primary.post = AsyncMock(side_effect=mock_post)
     adapter._client_secondary.post = AsyncMock(side_effect=mock_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_get)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_get)
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_TRON_TX,
@@ -685,6 +696,8 @@ async def test_ethereum_adapter_dual_provider_log_mismatch_fails_consensus():
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
     adapter._client_secondary.post = AsyncMock(side_effect=mock_secondary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_primary_post)
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_EVM_TX,
@@ -777,6 +790,8 @@ async def test_tron_adapter_dual_provider_log_mismatch_fails_consensus():
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
     adapter._client_secondary.post = AsyncMock(side_effect=mock_secondary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_primary_post)
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_TRON_TX,
@@ -1026,6 +1041,7 @@ async def test_tron_adapter_missing_secondary_fails_closed():
         return resp
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_primary_post)
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_TRON_TX,
@@ -1102,6 +1118,7 @@ async def test_tron_adapter_identical_secondary_fails_closed():
         return resp
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_primary_post)
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_TRON_TX,
@@ -1172,7 +1189,9 @@ async def test_tron_adapter_unavailable_secondary_fails_closed():
         return resp
 
     adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_primary_post)
     adapter._client_secondary.post = AsyncMock(side_effect=httpx.ConnectTimeout("Secondary down"))
+    adapter._client_secondary.get = AsyncMock(side_effect=httpx.ConnectTimeout("Secondary down"))
 
     res = await adapter.verify_transaction(
         tx_hash=SAMPLE_TRON_TX,
@@ -1380,3 +1399,318 @@ async def test_tron_adapter_initial_resilience_429_failover_with_consensus_faile
     assert res.final_status == DecisionStatus.UNVERIFIABLE
     assert res.final_reason_code == ReasonCode.RPC_UNAVAILABLE
     assert res.is_finalized is False
+
+
+@pytest.mark.asyncio
+async def test_tron_adapter_consensus_normalizes_hex_log_formatting():
+    """Verify TRON dual-provider consensus accepts equivalent 40-char/0x-prefixed log hex."""
+    settings = _get_multichain_test_settings().model_copy(
+        update={"TRON_API_SECONDARY": "https://tron-sec.example.com"}
+    )
+    adapter = TronAdapter(settings=settings)
+
+    tron_usdt_hex42 = tron_base58_to_hex(TRON_USDT_CONTRACT)
+    tron_usdt_hex40 = tron_usdt_hex42[2:]
+    sender_hex42 = tron_base58_to_hex(SAMPLE_TRON_SENDER)
+    recipient_hex42 = tron_base58_to_hex(SAMPLE_TRON_RECEIVER)
+    transfer_topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    from_topic = sender_hex42[2:].zfill(64)
+    to_topic = recipient_hex42[2:].zfill(64)
+    data_hex = hex(250_000_000)[2:].zfill(64)
+
+    primary_info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "receipt": None,
+        "log": [
+            {
+                "address": tron_usdt_hex42,
+                "topics": [transfer_topic, from_topic, to_topic],
+                "data": data_hex,
+            }
+        ],
+    }
+    secondary_info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "receipt": {"result": "SUCCESS"},
+        "log": [
+            {
+                "address": f"0x{tron_usdt_hex40.upper()}",
+                "topics": [f"0x{transfer_topic.upper()}", f"0x{from_topic}", f"0x{to_topic}"],
+                "data": f"0x{data_hex.upper()}",
+            }
+        ],
+    }
+    mock_tx_body = {"txID": SAMPLE_TRON_TX, "ret": None}
+
+    async def mock_primary_post(url, **kwargs):
+        url_str = str(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if "gettransactioninfobyid" in url_str:
+            resp.json.return_value = primary_info
+        elif "gettransactionbyid" in url_str:
+            resp.json.return_value = mock_tx_body
+        return resp
+
+    async def mock_secondary_post(url, **kwargs):
+        url_str = str(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if "gettransactioninfobyid" in url_str:
+            resp.json.return_value = secondary_info
+        return resp
+
+    async def mock_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "block_header": {"raw_data": {"number": 60_000_100}},
+            "blockID": "0000000003938760" + "00" * 24,
+        }
+        return resp
+
+    adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_secondary.post = AsyncMock(side_effect=mock_secondary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_get)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_get)
+
+    res = await adapter.verify_transaction(
+        tx_hash=SAMPLE_TRON_TX,
+        expected_receiver=SAMPLE_TRON_RECEIVER,
+        expected_amount_usdt=Decimal("250.00"),
+    )
+
+    assert res.verification_result.rpc_agreement is True
+    assert res.final_status == DecisionStatus.GENUINE_TRANSFER_FINALIZED
+    assert res.is_finalized is True
+
+
+@pytest.mark.asyncio
+async def test_tron_adapter_malformed_block_headers_fail_closed_to_unverifiable():
+    """Verify null or missing block_header fields yield UNVERIFIABLE without AttributeError."""
+    settings = _get_multichain_test_settings().model_copy(
+        update={"TRON_API_SECONDARY": "https://tron-sec.example.com"}
+    )
+    adapter = TronAdapter(settings=settings)
+
+    tron_usdt_hex42 = tron_base58_to_hex(TRON_USDT_CONTRACT)
+    sender_hex42 = tron_base58_to_hex(SAMPLE_TRON_SENDER)
+    recipient_hex42 = tron_base58_to_hex(SAMPLE_TRON_RECEIVER)
+    transfer_topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    from_topic = sender_hex42[2:].zfill(64)
+    to_topic = recipient_hex42[2:].zfill(64)
+    data_hex = hex(100_000_000)[2:].zfill(64)
+
+    valid_info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "receipt": {"result": "SUCCESS"},
+        "log": [
+            {
+                "address": tron_usdt_hex42,
+                "topics": [transfer_topic, from_topic, to_topic],
+                "data": data_hex,
+            }
+        ],
+    }
+    mock_tx_body = {"txID": SAMPLE_TRON_TX, "ret": [{"contractRet": "SUCCESS"}]}
+
+    async def mock_post(url, **kwargs):
+        url_str = str(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if "gettransactioninfobyid" in url_str:
+            resp.json.return_value = valid_info
+        elif "gettransactionbyid" in url_str:
+            resp.json.return_value = mock_tx_body
+        return resp
+
+    async def mock_null_header_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"block_header": None}
+        return resp
+
+    adapter._client_primary.post = AsyncMock(side_effect=mock_post)
+    adapter._client_secondary.post = AsyncMock(side_effect=mock_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_null_header_get)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_null_header_get)
+
+    res = await adapter.verify_transaction(
+        tx_hash=SAMPLE_TRON_TX,
+        expected_receiver=SAMPLE_TRON_RECEIVER,
+        expected_amount_usdt=Decimal("100.00"),
+    )
+
+    assert res.verification_result.rpc_agreement is True
+    assert res.verification_result.decision_status == DecisionStatus.MATCH_AWAITING_FINALITY
+    assert res.finality_evidence.verification_status == FinalityStatus.UNVERIFIABLE
+    assert res.finality_evidence.finalized_block_number is None
+    assert res.final_status == DecisionStatus.UNVERIFIABLE
+    assert res.is_finalized is False
+
+
+def test_tron_adapter_skips_malformed_transfer_log_without_crashing():
+    """Verify malformed TRC-20 Transfer logs are skipped rather than raising ValueError."""
+    settings = _get_multichain_test_settings()
+    adapter = TronAdapter(settings=settings)
+
+    tron_usdt_hex42 = tron_base58_to_hex(TRON_USDT_CONTRACT)
+    sender_hex42 = tron_base58_to_hex(SAMPLE_TRON_SENDER)
+    recipient_hex42 = tron_base58_to_hex(SAMPLE_TRON_RECEIVER)
+    transfer_topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+    info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "log": [
+            {
+                "address": f"0x{tron_usdt_hex42[2:]}",
+                "topics": [transfer_topic, "not-hex", "short"],
+                "data": "zzzz",
+            },
+            {
+                "address": f"0x{tron_usdt_hex42[2:]}",
+                "topics": [
+                    transfer_topic,
+                    sender_hex42[2:].zfill(64),
+                    recipient_hex42[2:].zfill(64),
+                ],
+                "data": hex(50_000_000)[2:].zfill(64),
+            },
+        ],
+    }
+
+    transfers, unapproved, zero_count = adapter._decode_tron_transfers(info)
+    assert len(transfers) == 1
+    assert transfers[0].amount_usdt == Decimal("50.00")
+    assert unapproved == 0
+    assert zero_count == 0
+
+
+@pytest.mark.asyncio
+async def test_tron_adapter_health_check_handles_null_header_safely():
+    """Verify TronAdapter.health_check handles null block_header and sanitizes endpoint URL."""
+    settings = _get_multichain_test_settings().model_copy(
+        update={"TRON_API_PRIMARY": "https://user:secret@api.trongrid.io/token/abcdef1234567890"}
+    )
+    adapter = TronAdapter(settings=settings)
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {"block_header": None}
+    adapter._client_primary.get = AsyncMock(return_value=resp)
+
+    res = await adapter.health_check()
+    assert res.health_state.value == "HEALTHY"
+    assert res.block_height == 0
+    assert res.latency_ms >= 0.0
+    assert "secret" not in res.endpoint
+    assert "abcdef1234567890" not in res.endpoint
+
+
+@pytest.mark.asyncio
+async def test_tron_adapter_api_key_not_leaked_to_non_trongrid_secondary_and_null_receipt_safe():
+    """Verify TRON_PRO_API_KEY is sent only to TronGrid hosts and null receipt/log fields do not crash."""
+    settings = _get_multichain_test_settings().model_copy(
+        update={
+            "TRON_API_PRIMARY": "https://api.trongrid.io",
+            "TRON_API_SECONDARY": "https://tron-sec.example.com",
+            "TRON_PRO_API_KEY": "super-secret-trongrid-key",
+        }
+    )
+    adapter = TronAdapter(settings=settings)
+
+    observed_primary_headers: list[dict[str, str]] = []
+    observed_secondary_headers: list[dict[str, str]] = []
+
+    tron_usdt_hex42 = tron_base58_to_hex(TRON_USDT_CONTRACT)
+    sender_hex42 = tron_base58_to_hex(SAMPLE_TRON_SENDER)
+    recipient_hex42 = tron_base58_to_hex(SAMPLE_TRON_RECEIVER)
+    transfer_topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    from_topic = sender_hex42[2:].zfill(64)
+    to_topic = recipient_hex42[2:].zfill(64)
+    data_hex = hex(100_000_000)[2:].zfill(64)
+
+    primary_info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "receipt": {"result": "SUCCESS"},
+        "log": [
+            {
+                "address": tron_usdt_hex42,
+                "topics": [transfer_topic, from_topic, to_topic],
+                "data": data_hex,
+            }
+        ],
+    }
+    secondary_info = {
+        "id": SAMPLE_TRON_TX,
+        "blockNumber": 60_000_000,
+        "receipt": None,
+        "log": [
+            {
+                "address": f"0x{tron_usdt_hex42[2:]}",
+                "topics": [transfer_topic, from_topic, to_topic],
+                "data": data_hex,
+            }
+        ],
+    }
+
+    async def mock_primary_post(url, **kwargs):
+        observed_primary_headers.append(dict(kwargs.get("headers") or {}))
+        resp = MagicMock()
+        resp.status_code = 200
+        if "gettransactioninfobyid" in str(url):
+            resp.json.return_value = primary_info
+        else:
+            resp.json.return_value = {"txID": SAMPLE_TRON_TX, "ret": [{"contractRet": "SUCCESS"}]}
+        return resp
+
+    async def mock_secondary_post(url, **kwargs):
+        observed_secondary_headers.append(dict(kwargs.get("headers") or {}))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = secondary_info
+        return resp
+
+    async def mock_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "block_header": {"raw_data": {"number": 60_000_100}},
+            "blockID": "0000000003938760" + "00" * 24,
+        }
+        return resp
+
+    adapter._client_primary.post = AsyncMock(side_effect=mock_primary_post)
+    adapter._client_secondary.post = AsyncMock(side_effect=mock_secondary_post)
+    adapter._client_primary.get = AsyncMock(side_effect=mock_get)
+    adapter._client_secondary.get = AsyncMock(side_effect=mock_get)
+
+    res = await adapter.verify_transaction(
+        tx_hash=SAMPLE_TRON_TX,
+        expected_receiver=SAMPLE_TRON_RECEIVER,
+        expected_amount_usdt=Decimal("100.00"),
+    )
+
+    assert res.verification_result.rpc_agreement is True
+    assert res.final_status == DecisionStatus.GENUINE_TRANSFER_FINALIZED
+    assert all(
+        h.get("TRON-PRO-API-KEY") == "super-secret-trongrid-key" for h in observed_primary_headers
+    )
+    assert observed_secondary_headers
+    assert all("TRON-PRO-API-KEY" not in h for h in observed_secondary_headers)
+
+    # Also verify "log": None on both providers does not raise TypeError
+    primary_info["log"] = None
+    secondary_info["log"] = None
+    res_null_logs = await adapter.verify_transaction(tx_hash=SAMPLE_TRON_TX)
+    assert res_null_logs.verification_result.rpc_agreement is True
+    assert (
+        res_null_logs.verification_result.decision_status
+        == DecisionStatus.NO_SUPPORTED_TOKEN_TRANSFER
+    )
+    assert adapter._normalize_tron_log_address("0x41" + "ab" * 19) == "41" + "41" + "ab" * 19
