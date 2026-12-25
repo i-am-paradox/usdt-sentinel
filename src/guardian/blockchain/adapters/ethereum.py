@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -17,7 +18,12 @@ from guardian.blockchain.adapters.base import (
     TransactionLookupResult,
 )
 from guardian.blockchain.balance import BalanceResult
-from guardian.blockchain.models import ProviderCheckResult, ProviderHealthState, ProviderId
+from guardian.blockchain.models import (
+    ProviderCheckResult,
+    ProviderHealthState,
+    ProviderId,
+    sanitize_rpc_url,
+)
 from guardian.core.config import Settings, get_settings
 from guardian.domain.networks import (
     ETH_CHAIN_ID,
@@ -49,6 +55,37 @@ logger = logging.getLogger("guardian.blockchain.adapters.ethereum")
 # ERC-20 balanceOf(address) selector: keccak256("balanceOf(address)")[:4]
 BALANCE_OF_SELECTOR = "0x70a08231"
 ETH_FINALITY_ALGORITHM_VERSION = "v1.0.0-eth-pos"
+_URL_RE = re.compile(r"https?://[^\s'\",;)}>]+")
+
+
+def _parse_hex_int(value: Any) -> int | None:
+    """Parse a non-negative integer from an RPC hex string or int, rejecting booleans."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw.lower() == "0x":
+            return None
+        try:
+            parsed = int(raw, 16)
+        except ValueError:
+            return None
+        return parsed if parsed >= 0 else None
+    return None
+
+
+def _sanitize_error(err: Exception, *urls: str) -> str:
+    """Strip credentials and query secrets from RPC exception messages."""
+    msg = str(err)
+    for raw_url in urls:
+        cleaned = raw_url.strip()
+        if cleaned:
+            safe = sanitize_rpc_url(cleaned)
+            msg = msg.replace(cleaned, safe)
+            msg = msg.replace(cleaned.rstrip("/"), safe)
+    return _URL_RE.sub(lambda match: sanitize_rpc_url(match.group(0)), msg)
 
 
 class EthereumAdapter(NetworkAdapter):
@@ -103,17 +140,26 @@ class EthereumAdapter(NetworkAdapter):
         params: list[Any],
     ) -> Any:
         """Execute a raw JSON-RPC call over HTTP POST with error handling."""
+        if not url:
+            raise ValueError("Ethereum RPC URL is not configured")
+        safe_url = sanitize_rpc_url(url)
         payload = {
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
             "id": 1,
         }
-        res = await client.post(url, json=payload)
-        res.raise_for_status()
-        data = res.json()
+        try:
+            res = await client.post(url, json=payload)
+            res.raise_for_status()
+            data = res.json()
+        except Exception as err:
+            raise RuntimeError(_sanitize_error(err, url)) from err
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Unexpected non-dict RPC response from {safe_url}")
         if "error" in data:
-            msg = f"RPC Error {data['error'].get('code')}: {data['error'].get('message')}"
+            err_obj = data["error"] if isinstance(data["error"], dict) else {}
+            msg = f"RPC Error {err_obj.get('code')}: {err_obj.get('message')}"
             raise RuntimeError(msg)
         return data.get("result")
 
@@ -143,8 +189,7 @@ class EthereumAdapter(NetworkAdapter):
                 [clean_tx],
             )
             if receipt and isinstance(receipt, dict) and "blockNumber" in receipt:
-                blk_hex = receipt.get("blockNumber")
-                blk_num = int(blk_hex, 16) if blk_hex else None
+                blk_num = _parse_hex_int(receipt.get("blockNumber"))
                 return TransactionLookupResult(
                     network=SupportedNetwork.ETHEREUM,
                     outcome=LookupOutcome.FOUND,
@@ -160,8 +205,7 @@ class EthereumAdapter(NetworkAdapter):
                 [clean_tx],
             )
             if tx_obj and isinstance(tx_obj, dict):
-                blk_hex = tx_obj.get("blockNumber")
-                blk_num = int(blk_hex, 16) if blk_hex else None
+                blk_num = _parse_hex_int(tx_obj.get("blockNumber"))
                 return TransactionLookupResult(
                     network=SupportedNetwork.ETHEREUM,
                     outcome=LookupOutcome.FOUND,
@@ -175,12 +219,13 @@ class EthereumAdapter(NetworkAdapter):
                 tx_hash=clean_tx,
             )
         except Exception as err:
-            logger.warning("Ethereum transaction lookup error for %s: %s", clean_tx, err)
+            safe_err = _sanitize_error(err, self._primary_url)
+            logger.warning("Ethereum transaction lookup error for %s: %s", clean_tx, safe_err)
             return TransactionLookupResult(
                 network=SupportedNetwork.ETHEREUM,
                 outcome=LookupOutcome.UNAVAILABLE,
                 tx_hash=clean_tx,
-                detail=str(err),
+                detail=safe_err,
             )
 
     def _decode_receipt_transfers(
@@ -191,73 +236,106 @@ class EthereumAdapter(NetworkAdapter):
         Returns:
             (eligible_usdt_transfers, unapproved_transfers_count, zero_count)
         """
-        raw_logs = receipt.get("logs", [])
+        raw_logs = receipt.get("logs")
+        if not isinstance(raw_logs, list):
+            return [], 0, 0
+
         canonical_usdt = ETH_USDT_CONTRACT.lower()
         eligible_transfers: list[DecodedTransfer] = []
         unapproved_transfers_count = 0
         zero_count = 0
 
-        clean_tx = str(receipt.get("transactionHash", ""))
-        raw_bn = receipt.get("blockNumber", "0x0")
-        tx_block_num = int(raw_bn, 16) if isinstance(raw_bn, str) else int(raw_bn or 0)
-        tx_block_hash = str(receipt.get("blockHash", ""))
+        clean_tx = str(receipt.get("transactionHash") or "")
+        tx_block_num = _parse_hex_int(receipt.get("blockNumber")) or 0
+        tx_block_hash = str(receipt.get("blockHash") or "")
 
         for idx, log in enumerate(raw_logs):
-            emitter = str(log.get("address", "")).lower()
-            topics = log.get("topics", [])
-            data = str(log.get("data", "0x"))
+            if not isinstance(log, dict):
+                continue
+            emitter = str(log.get("address") or "").lower()
+            topics = log.get("topics")
+            if not isinstance(topics, list) or not topics or not isinstance(topics[0], str):
+                continue
 
-            if topics and topics[0].lower() == TRANSFER_EVENT_TOPIC0.lower():
+            if topics[0].lower() == TRANSFER_EVENT_TOPIC0.lower():
                 if emitter != canonical_usdt:
                     unapproved_transfers_count += 1
                     continue
 
-                if len(topics) >= 3:
-                    sender_addr = Web3.to_checksum_address("0x" + topics[1][-40:])
-                    receiver_addr = Web3.to_checksum_address("0x" + topics[2][-40:])
-                    raw_val = int(data, 16) if data not in ("0x", "") else 0
-                    if raw_val == 0:
-                        zero_count += 1
-                        continue
+                if (
+                    len(topics) < 3
+                    or not isinstance(topics[1], str)
+                    or not isinstance(topics[2], str)
+                ):
+                    continue
 
-                    amount_dec = Decimal(raw_val) / Decimal(10**ETH_USDT_DECIMALS)
-                    log_idx_raw = log.get("logIndex")
-                    if isinstance(log_idx_raw, str):
-                        log_idx = int(log_idx_raw, 16)
-                    elif isinstance(log_idx_raw, int):
-                        log_idx = log_idx_raw
-                    else:
-                        log_idx = idx
+                sender_hex = topics[1].removeprefix("0x")
+                receiver_hex = topics[2].removeprefix("0x")
+                if len(sender_hex) < 40 or len(receiver_hex) < 40:
+                    logger.warning("Skipping malformed Ethereum Transfer log topics at idx %d", idx)
+                    continue
 
-                    decoded = DecodedTransfer(
-                        contract_address=Web3.to_checksum_address(ETH_USDT_CONTRACT),
-                        from_address=sender_addr,
-                        to_address=receiver_addr,
-                        raw_amount=raw_val,
-                        amount_usdt=amount_dec,
-                        log_index=log_idx,
-                        transaction_hash=clean_tx,
-                        block_number=tx_block_num,
-                        block_hash=tx_block_hash,
-                    )
-                    eligible_transfers.append(decoded)
+                raw_data = log.get("data", "0x")
+                if not isinstance(raw_data, str):
+                    logger.warning("Skipping non-string Ethereum Transfer log data at idx %d", idx)
+                    continue
+
+                try:
+                    sender_addr = Web3.to_checksum_address("0x" + sender_hex[-40:])
+                    receiver_addr = Web3.to_checksum_address("0x" + receiver_hex[-40:])
+                    data_clean = raw_data.strip()
+                    raw_val = 0 if data_clean in ("", "0x") else int(data_clean, 16)
+                    if raw_val < 0:
+                        raise ValueError("negative Transfer data")
+                except ValueError:
+                    logger.warning("Skipping malformed Ethereum Transfer log at idx %d", idx)
+                    continue
+
+                if raw_val == 0:
+                    zero_count += 1
+                    continue
+
+                amount_dec = Decimal(raw_val) / Decimal(10**ETH_USDT_DECIMALS)
+                parsed_log_idx = _parse_hex_int(log.get("logIndex"))
+                log_idx = parsed_log_idx if parsed_log_idx is not None else idx
+
+                decoded = DecodedTransfer(
+                    contract_address=Web3.to_checksum_address(ETH_USDT_CONTRACT),
+                    from_address=sender_addr,
+                    to_address=receiver_addr,
+                    raw_amount=raw_val,
+                    amount_usdt=amount_dec,
+                    log_index=log_idx,
+                    transaction_hash=clean_tx,
+                    block_number=tx_block_num,
+                    block_hash=tx_block_hash,
+                )
+                eligible_transfers.append(decoded)
 
         return eligible_transfers, unapproved_transfers_count, zero_count
 
     @staticmethod
     def _compare_receipt_logs(logs_a: list[dict[str, Any]], logs_b: list[dict[str, Any]]) -> bool:
         """Verify byte-for-byte topic and data equivalence across dual-provider receipts."""
+        if not isinstance(logs_a, list) or not isinstance(logs_b, list):
+            return False
         if len(logs_a) != len(logs_b):
             return False
         for la, lb in zip(logs_a, logs_b, strict=True):
-            if str(la.get("address", "")).lower() != str(lb.get("address", "")).lower():
+            if not isinstance(la, dict) or not isinstance(lb, dict):
                 return False
-            topics_a = [str(t).lower() for t in la.get("topics", [])]
-            topics_b = [str(t).lower() for t in lb.get("topics", [])]
+            if str(la.get("address") or "").lower() != str(lb.get("address") or "").lower():
+                return False
+            topics_a_raw = la.get("topics")
+            topics_b_raw = lb.get("topics")
+            if not isinstance(topics_a_raw, list) or not isinstance(topics_b_raw, list):
+                return False
+            topics_a = [str(t).lower() for t in topics_a_raw]
+            topics_b = [str(t).lower() for t in topics_b_raw]
             if topics_a != topics_b:
                 return False
-            data_a = str(la.get("data", "0x")).lower()
-            data_b = str(lb.get("data", "0x")).lower()
+            data_a = str(la.get("data") or "0x").lower()
+            data_b = str(lb.get("data") or "0x").lower()
             if data_a != data_b:
                 return False
         return True
@@ -278,6 +356,22 @@ class EthereumAdapter(NetworkAdapter):
             Decimal(str(expected_amount_usdt)) if expected_amount_usdt is not None else None
         )
 
+        if not self._primary_url:
+            err_dict = {"error": "Primary Ethereum RPC endpoint is not configured"}
+            v_res = VerificationResult(
+                decision_status=DecisionStatus.UNVERIFIABLE,
+                reason_code=ReasonCode.RPC_UNAVAILABLE,
+                chain_id=ETH_CHAIN_ID,
+                transaction_hash=clean_tx,
+                rpc_agreement=False,
+            )
+            f_evi = FinalizedEvidence(
+                verification_status=FinalityStatus.UNVERIFIABLE,
+                provider_evidence=err_dict,
+                evidence_digest=generate_evidence_digest(err_dict),
+            )
+            return FinalizedVerificationResult(verification_result=v_res, finality_evidence=f_evi)
+
         try:
             receipt, tx_obj = await asyncio.gather(
                 self._rpc_call(
@@ -288,7 +382,8 @@ class EthereumAdapter(NetworkAdapter):
                 ),
             )
         except Exception as err:
-            err_dict = {"error": f"Failed querying primary Ethereum RPC: {err}"}
+            safe_err = _sanitize_error(err, self._primary_url)
+            err_dict = {"error": f"Failed querying primary Ethereum RPC: {safe_err}"}
             v_res = VerificationResult(
                 decision_status=DecisionStatus.UNVERIFIABLE,
                 reason_code=ReasonCode.RPC_UNAVAILABLE,
@@ -336,10 +431,43 @@ class EthereumAdapter(NetworkAdapter):
             )
             return FinalizedVerificationResult(verification_result=v_res, finality_evidence=f_evi)
 
-        # Check execution status (1 = success, 0 = reverted)
-        status_val = int(receipt.get("status", "0x0"), 16)
-        tx_block_num = int(receipt.get("blockNumber", "0x0"), 16)
-        tx_block_hash = str(receipt.get("blockHash", ""))
+        if not isinstance(receipt, dict):
+            err_dict = {"error": "Malformed non-object Ethereum transaction receipt"}
+            v_res = VerificationResult(
+                decision_status=DecisionStatus.UNVERIFIABLE,
+                reason_code=ReasonCode.RPC_UNAVAILABLE,
+                chain_id=ETH_CHAIN_ID,
+                transaction_hash=clean_tx,
+                rpc_agreement=False,
+            )
+            f_evi = FinalizedEvidence(
+                verification_status=FinalityStatus.UNVERIFIABLE,
+                provider_evidence=err_dict,
+                evidence_digest=generate_evidence_digest(err_dict),
+            )
+            return FinalizedVerificationResult(verification_result=v_res, finality_evidence=f_evi)
+
+        # Check execution status (1 = success, 0 = reverted); fail closed if null/malformed
+        status_val = _parse_hex_int(receipt.get("status"))
+        tx_block_num = _parse_hex_int(receipt.get("blockNumber"))
+        raw_block_hash = receipt.get("blockHash")
+        tx_block_hash = raw_block_hash.strip() if isinstance(raw_block_hash, str) else ""
+
+        if status_val not in (0, 1) or tx_block_num is None:
+            err_dict = {"error": "Malformed Ethereum receipt: invalid status or blockNumber"}
+            v_res = VerificationResult(
+                decision_status=DecisionStatus.UNVERIFIABLE,
+                reason_code=ReasonCode.RPC_UNAVAILABLE,
+                chain_id=ETH_CHAIN_ID,
+                transaction_hash=clean_tx,
+                rpc_agreement=False,
+            )
+            f_evi = FinalizedEvidence(
+                verification_status=FinalityStatus.UNVERIFIABLE,
+                provider_evidence=err_dict,
+                evidence_digest=generate_evidence_digest(err_dict),
+            )
+            return FinalizedVerificationResult(verification_result=v_res, finality_evidence=f_evi)
 
         if status_val == 0:
             v_res = VerificationResult(
@@ -429,33 +557,55 @@ class EthereumAdapter(NetworkAdapter):
                 ),
             )
         except Exception as err:
-            logger.warning("Failed querying Ethereum finality headers: %s", err)
+            logger.warning(
+                "Failed querying Ethereum finality headers: %s",
+                _sanitize_error(err, self._primary_url),
+            )
             head_block = None
             fin_block = None
             tx_block = None
 
-        if not head_block or not fin_block or not tx_block:
+        if (
+            not isinstance(head_block, dict)
+            or not isinstance(fin_block, dict)
+            or not isinstance(tx_block, dict)
+        ):
             f_status = FinalityStatus.UNVERIFIABLE
             confs = 0
             finalized_num = None
             finalized_hash = None
         else:
-            head_num = int(head_block.get("number", "0x0"), 16)
-            finalized_num = int(fin_block.get("number", "0x0"), 16)
-            finalized_hash = str(fin_block.get("hash", ""))
-            tx_block_canonical_hash = str(tx_block.get("hash", ""))
+            head_num = _parse_hex_int(head_block.get("number"))
+            finalized_num = _parse_hex_int(fin_block.get("number"))
+            raw_fin_hash = fin_block.get("hash")
+            finalized_hash = raw_fin_hash.strip() if isinstance(raw_fin_hash, str) else ""
+            raw_canon_hash = tx_block.get("hash")
+            tx_block_canonical_hash = (
+                raw_canon_hash.strip() if isinstance(raw_canon_hash, str) else ""
+            )
 
-            confs = max(0, head_num - tx_block_num + 1)
-
-            # Canonical chain check: block hash in canonical chain must match receipt block hash
-            is_canonical = tx_block_canonical_hash.lower() == tx_block_hash.lower()
-
-            if not is_canonical:
-                f_status = FinalityStatus.REORG_DETECTED
-            elif tx_block_num <= finalized_num:
-                f_status = FinalityStatus.FINALIZED
+            if (
+                head_num is None
+                or finalized_num is None
+                or not tx_block_canonical_hash
+                or not tx_block_hash
+            ):
+                f_status = FinalityStatus.UNVERIFIABLE
+                confs = 0
+                finalized_num = None
+                finalized_hash = None
             else:
-                f_status = FinalityStatus.AWAITING_FINALITY
+                confs = max(0, head_num - tx_block_num + 1)
+
+                # Canonical chain check: block hash in canonical chain must match receipt block hash
+                is_canonical = tx_block_canonical_hash.lower() == tx_block_hash.lower()
+
+                if not is_canonical:
+                    f_status = FinalityStatus.REORG_DETECTED
+                elif tx_block_num <= finalized_num:
+                    f_status = FinalityStatus.FINALIZED
+                else:
+                    f_status = FinalityStatus.AWAITING_FINALITY
 
         # Secondary provider consensus check:
         # Zero-trust requirement: An independent, distinct secondary RPC must be configured, available,
@@ -487,16 +637,23 @@ class EthereumAdapter(NetworkAdapter):
                     rpc_agreement = False
                     consensus_failure_reason = ReasonCode.RPC_UNAVAILABLE
                 else:
-                    b_status = int(rec_b.get("status", "0x0"), 16)
-                    b_block = int(rec_b.get("blockNumber", "0x0"), 16)
-                    b_hash = str(rec_b.get("blockHash", ""))
+                    b_status = _parse_hex_int(rec_b.get("status"))
+                    b_block = _parse_hex_int(rec_b.get("blockNumber"))
+                    raw_b_hash = rec_b.get("blockHash")
+                    b_hash = raw_b_hash.strip() if isinstance(raw_b_hash, str) else ""
+                    logs_a = receipt.get("logs")
+                    logs_b = rec_b.get("logs")
                     if (
-                        b_status != status_val
+                        b_status is None
+                        or b_block is None
+                        or not b_hash
+                        or not tx_block_hash
+                        or not isinstance(logs_a, list)
+                        or not isinstance(logs_b, list)
+                        or b_status != status_val
                         or b_block != tx_block_num
-                        or (b_hash and tx_block_hash and b_hash.lower() != tx_block_hash.lower())
-                        or not self._compare_receipt_logs(
-                            receipt.get("logs", []), rec_b.get("logs", [])
-                        )
+                        or b_hash.lower() != tx_block_hash.lower()
+                        or not self._compare_receipt_logs(logs_a, logs_b)
                     ):
                         logger.warning(
                             "Ethereum provider consensus mismatch for %s: "
@@ -514,7 +671,10 @@ class EthereumAdapter(NetworkAdapter):
                     else:
                         rpc_agreement = True
             except Exception as err:
-                logger.warning("Secondary Ethereum provider check failed: %s", err)
+                logger.warning(
+                    "Secondary Ethereum provider check failed: %s",
+                    _sanitize_error(err, self._secondary_url),
+                )
                 rpc_agreement = False
                 consensus_failure_reason = ReasonCode.RPC_UNAVAILABLE
 
@@ -591,6 +751,15 @@ class EthereumAdapter(NetworkAdapter):
         """Query ERC-20 Tether USD₮ balance of an EVM wallet address."""
         now = datetime.now(UTC)
         norm_addr = self.normalize_address(wallet_address)
+        if not self._primary_url:
+            return BalanceResult(
+                status="UNVERIFIABLE",
+                wallet_address=norm_addr,
+                token_contract=Web3.to_checksum_address(ETH_USDT_CONTRACT),
+                network=SupportedNetwork.ETHEREUM,
+                observed_at=now,
+                detail="ETH_RPC_PRIMARY is not configured",
+            )
         calldata = BALANCE_OF_SELECTOR + norm_addr[2:].lower().zfill(64)
 
         try:
@@ -604,14 +773,20 @@ class EthereumAdapter(NetworkAdapter):
                 "eth_call",
                 [call_param, "latest"],
             )
-            raw_int = int(res_hex, 16) if res_hex and res_hex != "0x" else 0
+            if res_hex in (None, "", "0x"):
+                raw_int = 0
+            else:
+                parsed_balance = _parse_hex_int(res_hex)
+                if parsed_balance is None:
+                    raise RuntimeError("Invalid eth_call balance response")
+                raw_int = parsed_balance
             amount_dec = Decimal(raw_int) / Decimal(10**ETH_USDT_DECIMALS)
 
             # Query current block number for evidence
             blk_hex = await self._rpc_call(
                 self._client_primary, self._primary_url, "eth_blockNumber", []
             )
-            blk_num = int(blk_hex, 16) if blk_hex else None
+            blk_num = _parse_hex_int(blk_hex)
 
             return BalanceResult(
                 status="CONSISTENT",
@@ -625,39 +800,63 @@ class EthereumAdapter(NetworkAdapter):
                 detail="Verified on Ethereum Mainnet",
             )
         except Exception as err:
-            logger.warning("Ethereum balance query error for %s: %s", norm_addr, err)
+            safe_err = _sanitize_error(err, self._primary_url)
+            logger.warning("Ethereum balance query error for %s: %s", norm_addr, safe_err)
             return BalanceResult(
                 status="UNVERIFIABLE",
                 wallet_address=norm_addr,
                 token_contract=Web3.to_checksum_address(ETH_USDT_CONTRACT),
                 network=SupportedNetwork.ETHEREUM,
                 observed_at=now,
-                detail=f"RPC Error: {err}",
+                detail=f"RPC Error: {safe_err}",
             )
 
     async def health_check(self) -> ProviderCheckResult:
         """Check Ethereum RPC endpoint health and chain ID."""
+        safe_endpoint = sanitize_rpc_url(self._primary_url)
+        if not self._primary_url:
+            return ProviderCheckResult(
+                provider_id=ProviderId.PRIMARY,
+                endpoint="",
+                health_state=ProviderHealthState.CONFIG_MISSING,
+                error_code="ETH_RPC_PRIMARY is not configured",
+            )
+
         start = datetime.now(UTC)
         try:
             cid_hex = await self._rpc_call(
                 self._client_primary, self._primary_url, "eth_chainId", []
             )
-            cid = int(cid_hex, 16)
+            cid = _parse_hex_int(cid_hex)
+            if cid is None:
+                return ProviderCheckResult(
+                    provider_id=ProviderId.PRIMARY,
+                    endpoint=safe_endpoint,
+                    health_state=ProviderHealthState.UNAVAILABLE,
+                    error_code="Malformed eth_chainId response",
+                )
             if cid != ETH_CHAIN_ID:
                 return ProviderCheckResult(
                     provider_id=ProviderId.PRIMARY,
-                    endpoint=self._primary_url,
+                    endpoint=safe_endpoint,
                     health_state=ProviderHealthState.UNHEALTHY,
                     error_code=f"Mismatched Chain ID: {cid} (expected {ETH_CHAIN_ID})",
                 )
             blk_hex = await self._rpc_call(
                 self._client_primary, self._primary_url, "eth_blockNumber", []
             )
-            blk_num = int(blk_hex, 16)
+            blk_num = _parse_hex_int(blk_hex)
+            if blk_num is None:
+                return ProviderCheckResult(
+                    provider_id=ProviderId.PRIMARY,
+                    endpoint=safe_endpoint,
+                    health_state=ProviderHealthState.UNAVAILABLE,
+                    error_code="Malformed eth_blockNumber response",
+                )
             latency = (datetime.now(UTC) - start).total_seconds()
             return ProviderCheckResult(
                 provider_id=ProviderId.PRIMARY,
-                endpoint=self._primary_url,
+                endpoint=safe_endpoint,
                 health_state=ProviderHealthState.HEALTHY,
                 block_height=blk_num,
                 chain_id=cid,
@@ -666,7 +865,7 @@ class EthereumAdapter(NetworkAdapter):
         except Exception as err:
             return ProviderCheckResult(
                 provider_id=ProviderId.PRIMARY,
-                endpoint=self._primary_url,
+                endpoint=safe_endpoint,
                 health_state=ProviderHealthState.UNAVAILABLE,
-                error_code=str(err),
+                error_code=_sanitize_error(err, self._primary_url),
             )
