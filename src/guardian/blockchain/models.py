@@ -45,6 +45,22 @@ def sanitize_rpc_url(url: str) -> str:
         return "<sanitized_url>"
 
 
+_URL_IN_TEXT_RE = re.compile(r"(?:https?|wss?)://[^\s'\"<>)\]]+", re.IGNORECASE)
+
+
+def sanitize_error_message(error: str | BaseException) -> str:
+    """Sanitize any RPC URLs embedded in an exception or log message."""
+    text = str(error)
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trimmed = raw.rstrip(".,;:")
+        suffix = raw[len(trimmed) :]
+        return f"{sanitize_rpc_url(trimmed)}{suffix}"
+
+    return _URL_IN_TEXT_RE.sub(_replace, text)
+
+
 class ProviderId(StrEnum):
     """Identifier for independent RPC endpoints."""
 

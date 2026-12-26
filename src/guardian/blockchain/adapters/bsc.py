@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any
 
@@ -20,6 +22,8 @@ from guardian.blockchain.models import (
     ProviderCheckResult,
     ProviderHealthState,
     ProviderId,
+    sanitize_error_message,
+    sanitize_rpc_url,
 )
 from guardian.core.config import Settings, get_settings
 from guardian.domain.networks import (
@@ -79,6 +83,19 @@ class BSCAdapter(NetworkAdapter):
     def normalize_tx_hash(self, tx_hash: str) -> str:
         return normalize_tx_hash(tx_hash, SupportedNetwork.BSC)
 
+    @staticmethod
+    def _parse_block_number(value: Any) -> int | None:
+        """Parse non-boolean, non-negative block numbers from int or hex string."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if value >= 0 else None
+        if isinstance(value, str):
+            clean = value.strip()
+            if re.fullmatch(r"0[xX][0-9a-fA-F]+", clean):
+                return int(clean, 16)
+        return None
+
     async def lookup_transaction(self, tx_hash: str) -> TransactionLookupResult:
         if not self.validate_tx_format(tx_hash):
             return TransactionLookupResult(
@@ -106,25 +123,23 @@ class BSCAdapter(NetworkAdapter):
         try:
             # Query receipt via primary BSC provider
             receipt = await self.provider_primary.get_transaction_receipt(clean_tx)
-            if receipt and isinstance(receipt, dict) and "blockNumber" in receipt:
-                blk = receipt.get("blockNumber")
+            if isinstance(receipt, Mapping) and "blockNumber" in receipt:
                 return TransactionLookupResult(
                     network=SupportedNetwork.BSC,
                     outcome=LookupOutcome.FOUND,
                     tx_hash=clean_tx,
-                    block_number=blk if isinstance(blk, int) else None,
+                    block_number=self._parse_block_number(receipt.get("blockNumber")),
                 )
             # Alternatively try get_transaction via underlying web3 if available
             if hasattr(self.provider_primary, "web3"):
                 try:
                     tx_obj = await self.provider_primary.web3.eth.get_transaction(clean_tx)  # type: ignore[arg-type]
-                    if tx_obj:
-                        blk = tx_obj.get("blockNumber")
+                    if isinstance(tx_obj, Mapping):
                         return TransactionLookupResult(
                             network=SupportedNetwork.BSC,
                             outcome=LookupOutcome.FOUND,
                             tx_hash=clean_tx,
-                            block_number=blk if isinstance(blk, int) else None,
+                            block_number=self._parse_block_number(tx_obj.get("blockNumber")),
                         )
                 except Exception:
                     pass
@@ -140,12 +155,13 @@ class BSCAdapter(NetworkAdapter):
                 tx_hash=clean_tx,
             )
         except Exception as err:
-            logger.warning("BSC transaction lookup error for %s: %s", clean_tx, err)
+            safe_err = sanitize_error_message(err)
+            logger.warning("BSC transaction lookup error for %s: %s", clean_tx, safe_err)
             return TransactionLookupResult(
                 network=SupportedNetwork.BSC,
                 outcome=LookupOutcome.UNAVAILABLE,
                 tx_hash=clean_tx,
-                detail=str(err),
+                detail=safe_err,
             )
 
     async def verify_transaction(
@@ -177,4 +193,26 @@ class BSCAdapter(NetworkAdapter):
                 health_state=ProviderHealthState.UNAVAILABLE,
                 error_code="BSC_NOT_CONFIGURED",
             )
-        return await self.provider_primary.check_health()
+        try:
+            res = await self.provider_primary.check_health()
+        except Exception as err:
+            safe_err = sanitize_error_message(err)
+            logger.warning("BSC provider health check failed: %s", safe_err)
+            raw_ep = getattr(self.provider_primary, "sanitized_url", None)
+            if not isinstance(raw_ep, str) or not raw_ep:
+                raw_ep = getattr(self.provider_primary, "endpoint_url", None)
+            if isinstance(raw_ep, str) and raw_ep:
+                safe_ep = sanitize_rpc_url(raw_ep) if "://" in raw_ep else raw_ep
+            else:
+                safe_ep = "unconfigured"
+            return ProviderCheckResult(
+                provider_id=ProviderId.PRIMARY,
+                endpoint=safe_ep,
+                health_state=ProviderHealthState.UNAVAILABLE,
+                error_code="HEALTH_CHECK_ERROR",
+            )
+        if isinstance(res.endpoint, str) and "://" in res.endpoint:
+            safe_endpoint = sanitize_rpc_url(res.endpoint)
+            if safe_endpoint != res.endpoint:
+                return res.model_copy(update={"endpoint": safe_endpoint})
+        return res
