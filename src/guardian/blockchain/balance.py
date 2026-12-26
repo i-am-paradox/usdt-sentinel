@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -10,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from web3 import Web3
 
 from guardian.blockchain.client import BSCProviderClient
+from guardian.blockchain.models import sanitize_error_message
 from guardian.core.config import Settings, get_settings
 from guardian.domain.constants import (
     APPROVED_USDT_CONTRACT,
@@ -72,14 +75,56 @@ class BalanceService:
         padded = clean_addr.zfill(64)
         return f"{BALANCE_OF_SELECTOR}{padded}"
 
-    def _parse_uint256(self, hex_data: str) -> int:
-        """Parse 32-byte hex string to integer."""
+    def _is_valid_block_number(self, value: Any) -> bool:
+        """Return True when value is a non-boolean, non-negative integer block height."""
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    def _extract_block_hash(self, header: Any) -> str | None:
+        """Normalize a block header hash from dict/Mapping/HexBytes/str representations."""
+        if not isinstance(header, Mapping):
+            return None
+        raw_hash = header.get("hash")
+        if raw_hash is None or isinstance(raw_hash, bool):
+            return None
+        if isinstance(raw_hash, (bytes, bytearray)) or hasattr(raw_hash, "hex"):
+            hash_str = raw_hash.hex()
+        elif isinstance(raw_hash, str):
+            hash_str = raw_hash.strip()
+        else:
+            return None
+        if not hash_str:
+            return None
+        if not hash_str.lower().startswith("0x"):
+            hash_str = f"0x{hash_str}"
+        normalized = hash_str.lower()
+        if not re.fullmatch(r"0x[0-9a-f]{64}", normalized):
+            return None
+        return normalized
+
+    def _parse_uint256(self, hex_data: Any) -> int:
+        """Parse 32-byte unsigned hex or bytes eth_call response to non-negative integer."""
+        if isinstance(hex_data, (bool, float)) or hex_data is None:
+            raise ValueError(f"Invalid uint256 response type: {type(hex_data).__name__}")
+        if isinstance(hex_data, (bytes, bytearray)):
+            if len(hex_data) > 32:
+                raise ValueError(f"uint256 byte payload exceeds 32 bytes: {len(hex_data)}")
+            return int.from_bytes(hex_data, "big")
+        if not isinstance(hex_data, str):
+            raise ValueError(f"Invalid uint256 response type: {type(hex_data).__name__}")
+
         clean = hex_data.strip()
-        if clean.startswith("0x"):
-            clean = clean[2:]
-        if not clean:
-            return 0
-        return int(clean, 16)
+        if clean.startswith(("0x", "0X")):
+            digits = clean[2:]
+            if not digits:
+                return 0
+        else:
+            digits = clean
+            if not digits:
+                return 0
+
+        if len(digits) > 64 or not re.fullmatch(r"[0-9a-fA-F]+", digits):
+            raise ValueError(f"Malformed uint256 hex payload: {hex_data!r}")
+        return int(digits, 16)
 
     async def get_wallet_usdt_balance(
         self,
@@ -95,13 +140,30 @@ class BalanceService:
             block_a = await self.provider_primary.get_block_number()
             block_b = await self.provider_secondary.get_block_number()
         except Exception as err:
-            logger.warning("Failed querying block numbers for balance check: %s", err)
+            safe_err = sanitize_error_message(err)
+            logger.warning("Failed querying block numbers for balance check: %s", safe_err)
             return BalanceResult(
                 status="UNVERIFIABLE",
                 wallet_address=norm_wallet,
                 token_contract=contract,
+                network=SupportedNetwork.BSC,
                 observed_at=now,
-                detail=f"RPC provider unavailable while establishing canonical block: {err}",
+                detail=f"RPC provider unavailable while establishing canonical block: {safe_err}",
+            )
+
+        if not self._is_valid_block_number(block_a) or not self._is_valid_block_number(block_b):
+            logger.warning(
+                "Invalid block numbers returned for balance check: primary=%r secondary=%r",
+                block_a,
+                block_b,
+            )
+            return BalanceResult(
+                status="UNVERIFIABLE",
+                wallet_address=norm_wallet,
+                token_contract=contract,
+                network=SupportedNetwork.BSC,
+                observed_at=now,
+                detail="RPC provider returned invalid block number while establishing canonical block.",
             )
 
         canonical_block = min(block_a, block_b)
@@ -116,13 +178,14 @@ class BalanceService:
                     self.provider_primary.get_block(canonical_block),
                     self.provider_secondary.get_block(canonical_block),
                 )
-                hash_a = hdr_a.get("hash") if isinstance(hdr_a, dict) else None
-                hash_b = hdr_b.get("hash") if isinstance(hdr_b, dict) else None
+                hash_a = self._extract_block_hash(hdr_a)
+                hash_b = self._extract_block_hash(hdr_b)
                 if not hash_a or not hash_b:
                     return BalanceResult(
                         status="UNVERIFIABLE",
                         wallet_address=norm_wallet,
                         token_contract=contract,
+                        network=SupportedNetwork.BSC,
                         block_number=canonical_block,
                         observed_at=now,
                         detail="Incomplete block header evidence from one or both RPC providers.",
@@ -138,6 +201,7 @@ class BalanceService:
                         status="UNVERIFIABLE",
                         wallet_address=norm_wallet,
                         token_contract=contract,
+                        network=SupportedNetwork.BSC,
                         block_number=canonical_block,
                         observed_at=now,
                         detail=(
@@ -147,80 +211,93 @@ class BalanceService:
                     )
                 canonical_block_hash = hash_a
             except Exception as err:
-                logger.warning("Could not fetch block headers for hash consensus: %s", err)
+                safe_err = sanitize_error_message(err)
+                logger.warning("Could not fetch block headers for hash consensus: %s", safe_err)
                 return BalanceResult(
                     status="UNVERIFIABLE",
                     wallet_address=norm_wallet,
                     token_contract=contract,
+                    network=SupportedNetwork.BSC,
                     block_number=canonical_block,
                     observed_at=now,
-                    detail=f"RPC provider error fetching block headers for consensus: {err}",
+                    detail=f"RPC provider error fetching block headers for consensus: {safe_err}",
                 )
-
-        target_block: Any = canonical_block
-        if canonical_block_hash:
-            target_block = {"blockHash": canonical_block_hash}
 
         try:
-            try:
-                res_a_hex = await self.provider_primary.eth_call(
-                    to_address=contract,
-                    data=calldata,
-                    block_identifier=target_block,
-                )
-                res_b_hex = await self.provider_secondary.eth_call(
-                    to_address=contract,
-                    data=calldata,
-                    block_identifier=target_block,
-                )
-                if canonical_block_hash:
-                    is_eip1898 = True
-            except Exception:
-                # EIP-1898 dict block identifier not supported by provider, fallback to common block
-                # with pre/post block-hash validation
-                res_a_hex = await self.provider_primary.eth_call(
-                    to_address=contract,
-                    data=calldata,
-                    block_identifier=canonical_block,
-                )
-                res_b_hex = await self.provider_secondary.eth_call(
-                    to_address=contract,
-                    data=calldata,
-                    block_identifier=canonical_block,
-                )
-                if (
-                    canonical_block_hash
-                    and hasattr(self.provider_primary, "get_block")
-                    and hasattr(self.provider_secondary, "get_block")
-                ):
-                    post_a, post_b = await asyncio.gather(
-                        self.provider_primary.get_block(canonical_block),
-                        self.provider_secondary.get_block(canonical_block),
+            if canonical_block_hash:
+                try:
+                    res_a_hex = await self.provider_primary.eth_call(
+                        to_address=contract,
+                        data=calldata,
+                        block_identifier={"blockHash": canonical_block_hash},
                     )
-                    post_hash_a = post_a.get("hash") if isinstance(post_a, dict) else None
-                    post_hash_b = post_b.get("hash") if isinstance(post_b, dict) else None
-                    if post_hash_a != canonical_block_hash or post_hash_b != canonical_block_hash:
-                        return BalanceResult(
-                            status="UNVERIFIABLE",
-                            wallet_address=norm_wallet,
-                            token_contract=contract,
-                            block_number=canonical_block,
-                            observed_at=now,
-                            detail="Reorganization detected during balance query fallback.",
+                    res_b_hex = await self.provider_secondary.eth_call(
+                        to_address=contract,
+                        data=calldata,
+                        block_identifier={"blockHash": canonical_block_hash},
+                    )
+                    is_eip1898 = True
+                except Exception:
+                    # EIP-1898 dict block identifier not supported by provider; fall back to
+                    # integer height with pre/post block-hash validation.
+                    res_a_hex = await self.provider_primary.eth_call(
+                        to_address=contract,
+                        data=calldata,
+                        block_identifier=canonical_block,
+                    )
+                    res_b_hex = await self.provider_secondary.eth_call(
+                        to_address=contract,
+                        data=calldata,
+                        block_identifier=canonical_block,
+                    )
+                    if hasattr(self.provider_primary, "get_block") and hasattr(
+                        self.provider_secondary, "get_block"
+                    ):
+                        post_a, post_b = await asyncio.gather(
+                            self.provider_primary.get_block(canonical_block),
+                            self.provider_secondary.get_block(canonical_block),
                         )
+                        post_hash_a = self._extract_block_hash(post_a)
+                        post_hash_b = self._extract_block_hash(post_b)
+                        if (
+                            post_hash_a != canonical_block_hash
+                            or post_hash_b != canonical_block_hash
+                        ):
+                            return BalanceResult(
+                                status="UNVERIFIABLE",
+                                wallet_address=norm_wallet,
+                                token_contract=contract,
+                                network=SupportedNetwork.BSC,
+                                block_number=canonical_block,
+                                observed_at=now,
+                                detail="Reorganization detected during balance query fallback.",
+                            )
+            else:
+                res_a_hex = await self.provider_primary.eth_call(
+                    to_address=contract,
+                    data=calldata,
+                    block_identifier=canonical_block,
+                )
+                res_b_hex = await self.provider_secondary.eth_call(
+                    to_address=contract,
+                    data=calldata,
+                    block_identifier=canonical_block,
+                )
 
             raw_a = self._parse_uint256(res_a_hex)
             raw_b = self._parse_uint256(res_b_hex)
         except Exception as err:
-            logger.warning("Failed querying balanceOf from providers: %s", err)
+            safe_err = sanitize_error_message(err)
+            logger.warning("Failed querying balanceOf from providers: %s", safe_err)
             return BalanceResult(
                 status="UNVERIFIABLE",
                 wallet_address=norm_wallet,
                 token_contract=contract,
+                network=SupportedNetwork.BSC,
                 block_number=canonical_block,
                 block_hash=canonical_block_hash,
                 observed_at=now,
-                detail=f"RPC provider error during balanceOf call: {err}",
+                detail=f"RPC provider error during balanceOf call: {safe_err}",
             )
 
         if raw_a != raw_b:
