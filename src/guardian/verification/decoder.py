@@ -1,5 +1,6 @@
 """Deterministic decoding and cryptographic validation of BEP-20 Transfer receipt logs."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +35,50 @@ class LogDecodingResult:
     unapproved_transfers: list[UnapprovedTokenTransfer] = field(default_factory=list)
 
 
+def to_hex_str(val: Any) -> str:
+    """Normalize bytes, HexBytes, or hex string into a lowercase 0x-prefixed string."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return "0x" + bytes(val).hex()
+    if hasattr(val, "hex") and callable(val.hex):
+        h = str(val.hex()).strip()
+    elif isinstance(val, str):
+        h = val.strip()
+    else:
+        return ""
+    if not h:
+        return ""
+    if not h.lower().startswith("0x"):
+        h = f"0x{h}"
+    return h.lower()
+
+
+def parse_non_negative_int(value: Any) -> int | None:
+    """Parse a non-negative integer while rejecting booleans and invalid inputs."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or s.startswith(("+", "-")) or "_" in s:
+            return None
+        try:
+            if s.lower().startswith("0x"):
+                if len(s) <= 2:
+                    return None
+                parsed = int(s, 16)
+            elif s.isascii() and s.isdigit():
+                parsed = int(s, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        return parsed if parsed >= 0 else None
+    return None
+
+
 def decode_transfer_logs(
     raw_logs: list[dict[str, Any]],
     expected_tx_hash: str,
@@ -62,7 +107,19 @@ def decode_transfer_logs(
     normalized_approved_contract = Web3.to_checksum_address(APPROVED_USDT_CONTRACT)
     normalized_expected_tx = expected_tx_hash.lower()
 
+    if not isinstance(raw_logs, (list, tuple)):
+        return LogDecodingResult(
+            transfers=[],
+            has_invalid_usdt_log=False,
+            unrelated_logs_count=0,
+            invalid_log_details=[],
+            unapproved_transfers=[],
+        )
+
     for idx, log in enumerate(raw_logs):
+        if not isinstance(log, Mapping):
+            unrelated_logs_count += 1
+            continue
         log_addr = log.get("address")
         if not log_addr:
             unrelated_logs_count += 1
@@ -75,31 +132,34 @@ def decode_transfer_logs(
             unrelated_logs_count += 1
             continue
 
-        topics = log.get("topics", [])
-        first_topic = str(topics[0]).lower() if topics else ""
+        raw_topics = log.get("topics")
+        topics = list(raw_topics) if isinstance(raw_topics, (list, tuple)) else []
+        first_topic = to_hex_str(topics[0]) if topics else ""
 
         # Check if log is from an unapproved token contract
         if checksum_addr != normalized_approved_contract:
             if first_topic == TRANSFER_EVENT_TOPIC0.lower():
-                log_idx = log.get("logIndex")
-                unapproved_transfers.append(
-                    UnapprovedTokenTransfer(
-                        contract_address=checksum_addr,
-                        log_index=idx if log_idx is None else int(log_idx),
-                        topics=topics,
-                        data=log.get("data"),
-                    )
+                raw_log_idx = log.get("logIndex")
+                parsed_unapproved_idx = (
+                    idx if raw_log_idx is None else parse_non_negative_int(raw_log_idx)
                 )
+                if parsed_unapproved_idx is not None:
+                    unapproved_transfers.append(
+                        UnapprovedTokenTransfer(
+                            contract_address=checksum_addr,
+                            log_index=parsed_unapproved_idx,
+                            topics=topics,
+                            data=log.get("data"),
+                        )
+                    )
             unrelated_logs_count += 1
             continue
 
         # Log is emitted by the canonical USDT contract.
-        topics = log.get("topics", [])
         if not topics:
             unrelated_logs_count += 1
             continue
 
-        first_topic = str(topics[0]).lower()
         if first_topic != TRANSFER_EVENT_TOPIC0.lower():
             # Other event on approved USDT contract (e.g. Approval)
             unrelated_logs_count += 1
@@ -113,8 +173,8 @@ def decode_transfer_logs(
             continue
 
         # Check rule 4: Indexed topics must be 32 bytes (66 hex chars) with 12 zero-byte prefix.
-        topic1 = str(topics[1]).lower()
-        topic2 = str(topics[2]).lower()
+        topic1 = to_hex_str(topics[1])
+        topic2 = to_hex_str(topics[2])
 
         if not (topic1.startswith("0x") and len(topic1) == 66 and topic1[2:26] == "0" * 24):
             has_invalid_usdt_log = True
@@ -138,7 +198,7 @@ def decode_transfer_logs(
         to_address = Web3.to_checksum_address(to_raw)
 
         # Check rule 5: Event data must be exactly 32 bytes (66 hex chars).
-        data_raw = str(log.get("data", "")).lower()
+        data_raw = to_hex_str(log.get("data"))
         if not (data_raw.startswith("0x") and len(data_raw) == 66):
             has_invalid_usdt_log = True
             invalid_log_details.append(f"Log {idx}: Data length invalid (expected 32 bytes)")
@@ -157,7 +217,7 @@ def decode_transfer_logs(
             continue
 
         # Check rule 7: Log transaction hash matches requested transaction.
-        log_tx_hash = str(log.get("transactionHash", "")).lower()
+        log_tx_hash = to_hex_str(log.get("transactionHash"))
         if log_tx_hash and log_tx_hash != normalized_expected_tx:
             has_invalid_usdt_log = True
             invalid_log_details.append(
@@ -166,13 +226,12 @@ def decode_transfer_logs(
             continue
 
         # Check rule 8: Log index is valid and unique within receipt.
-        log_index = log.get("logIndex")
-        if log_index is None:
-            log_index = idx
+        raw_log_index = log.get("logIndex")
+        log_index = idx if raw_log_index is None else parse_non_negative_int(raw_log_index)
 
-        if not isinstance(log_index, int) or log_index < 0:
+        if log_index is None:
             has_invalid_usdt_log = True
-            invalid_log_details.append(f"Log {idx}: Invalid logIndex '{log_index}'")
+            invalid_log_details.append(f"Log {idx}: Invalid logIndex '{raw_log_index}'")
             continue
 
         if log_index in seen_log_indices:
@@ -181,8 +240,17 @@ def decode_transfer_logs(
             continue
         seen_log_indices.add(log_index)
 
-        block_num = int(log.get("blockNumber", 0))
-        block_hash = str(log.get("blockHash", "")).lower()
+        raw_block_num = log.get("blockNumber")
+        if raw_block_num is None:
+            block_num = 0
+        else:
+            parsed_block_num = parse_non_negative_int(raw_block_num)
+            if parsed_block_num is None:
+                has_invalid_usdt_log = True
+                invalid_log_details.append(f"Log {idx}: Invalid blockNumber '{raw_block_num}'")
+                continue
+            block_num = parsed_block_num
+        block_hash = to_hex_str(log.get("blockHash"))
 
         # Build valid DecodedTransfer
         transfer = DecodedTransfer(
