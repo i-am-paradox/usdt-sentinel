@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import json
+import re
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -13,19 +15,29 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from guardian.blockchain.client import BSCProviderClient
+from guardian.blockchain.models import sanitize_rpc_url
 from guardian.config import Settings, get_settings
 from guardian.domain.constants import (
     DEFAULT_CONFIRMATION_BLOCKS,
 )
+from guardian.verification.decoder import parse_non_negative_int, to_hex_str
 from guardian.verification.models import (
     DecisionStatus,
     DecodedTransfer,
     ReasonCode,
     VerificationResult,
 )
+from guardian.verification.parser import InputType, classify_and_parse_input
 from guardian.verification.service import TransactionVerificationEngine
 
 FINALITY_ALGORITHM_VERSION = "v2.0.0-bep126"
+
+_URL_IN_TEXT_RE = re.compile(r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def _sanitize_error_message(err: BaseException | str) -> str:
+    """Scrub embedded RPC URLs and query credentials from error text."""
+    return _URL_IN_TEXT_RE.sub(lambda m: sanitize_rpc_url(m.group(0)), str(err))
 
 
 class FinalityStatus(StrEnum):
@@ -318,7 +330,13 @@ class FinalityEngine:
             and expected_amount_usdt is None
             and expected_log_index is None
         )
-        clean_tx = tx_hash.strip().lower()
+        clean_tx = tx_hash.strip().lower() if isinstance(tx_hash, str) else ""
+        try:
+            input_type, parsed_val = classify_and_parse_input(tx_hash)
+            if input_type == InputType.TRANSACTION_HASH:
+                clean_tx = parsed_val.lower()
+        except Exception:
+            pass
         cache_key = (56, clean_tx, FINALITY_ALGORITHM_VERSION)
 
         if is_generic and cache_key in self._finalized_cache:
@@ -381,7 +399,9 @@ class FinalityEngine:
                 self.provider_secondary.get_block(tx_block_num),
             )
         except Exception as err:
-            err_dict = {"error": f"Failed querying provider block headers or finality: {err}"}
+            err_dict = {
+                "error": f"Failed querying provider block headers or finality: {_sanitize_error_message(err)}"
+            }
             evidence = FinalizedEvidence(
                 verification_status=FinalityStatus.UNVERIFIABLE,
                 required_confirmations=req_confs,
@@ -394,12 +414,12 @@ class FinalityEngine:
             )
 
         if (
-            not isinstance(head_a, dict)
-            or not isinstance(head_b, dict)
-            or not isinstance(finalized_a, dict)
-            or not isinstance(finalized_b, dict)
-            or not isinstance(tx_block_a, dict)
-            or not isinstance(tx_block_b, dict)
+            not isinstance(head_a, Mapping)
+            or not isinstance(head_b, Mapping)
+            or not isinstance(finalized_a, Mapping)
+            or not isinstance(finalized_b, Mapping)
+            or not isinstance(tx_block_a, Mapping)
+            or not isinstance(tx_block_b, Mapping)
             or "number" not in head_a
             or "number" not in head_b
             or "hash" not in tx_block_a
@@ -421,18 +441,22 @@ class FinalityEngine:
                 finality_evidence=evidence,
             )
 
-        finalized_num_a = finalized_a.get("number")
-        finalized_num_b = finalized_b.get("number")
+        head_num_a = parse_non_negative_int(head_a.get("number"))
+        head_num_b = parse_non_negative_int(head_b.get("number"))
+        finalized_num_a = parse_non_negative_int(finalized_a.get("number"))
+        finalized_num_b = parse_non_negative_int(finalized_b.get("number"))
         if (
-            not isinstance(finalized_num_a, int)
-            or not isinstance(finalized_num_b, int)
+            head_num_a is None
+            or head_num_b is None
+            or finalized_num_a is None
+            or finalized_num_b is None
             or finalized_num_a <= 0
             or finalized_num_b <= 0
         ):
             err_dict = {
-                "error": "Finality API returned invalid or missing finalized block number",
-                "finalized_a": str(finalized_num_a),
-                "finalized_b": str(finalized_num_b),
+                "error": "Finality API returned invalid or missing block numbers",
+                "finalized_a": str(finalized_a.get("number")),
+                "finalized_b": str(finalized_b.get("number")),
             }
             evidence = FinalizedEvidence(
                 verification_status=FinalityStatus.UNVERIFIABLE,
@@ -447,8 +471,8 @@ class FinalityEngine:
 
         # If both providers report the exact same finalized block number, verify hash agreement
         if finalized_num_a == finalized_num_b:
-            hash_fin_a = finalized_a.get("hash")
-            hash_fin_b = finalized_b.get("hash")
+            hash_fin_a = to_hex_str(finalized_a.get("hash"))
+            hash_fin_b = to_hex_str(finalized_b.get("hash"))
             if hash_fin_a and hash_fin_b and hash_fin_a != hash_fin_b:
                 fork_dict = {
                     "finalized_fork_detected": True,
@@ -491,20 +515,25 @@ class FinalityEngine:
         finalized_height = min(finalized_num_a, finalized_num_b)
 
         # Reorg detection at tx_block_num — verify hash matches receipt on both
-        hash_at_tx_a = tx_block_a.get("hash")
-        hash_at_tx_b = tx_block_b.get("hash")
+        norm_tx_block_hash = to_hex_str(tx_block_hash)
+        hash_at_tx_a = to_hex_str(tx_block_a.get("hash"))
+        hash_at_tx_b = to_hex_str(tx_block_b.get("hash"))
 
-        if hash_at_tx_a != tx_block_hash or hash_at_tx_b != tx_block_hash:
+        if (
+            not norm_tx_block_hash
+            or hash_at_tx_a != norm_tx_block_hash
+            or hash_at_tx_b != norm_tx_block_hash
+        ):
             reorg_dict = {
                 "reorg_detected": True,
-                "receipt_block_hash": tx_block_hash,
+                "receipt_block_hash": norm_tx_block_hash or tx_block_hash,
                 "provider_a_block_hash": hash_at_tx_a,
                 "provider_b_block_hash": hash_at_tx_b,
             }
             evidence = FinalizedEvidence(
                 verification_status=FinalityStatus.REORG_DETECTED,
                 finalized_block_number=tx_block_num,
-                finalized_block_hash=tx_block_hash,
+                finalized_block_hash=norm_tx_block_hash or tx_block_hash,
                 required_confirmations=req_confs,
                 provider_evidence=reorg_dict,
                 evidence_digest=generate_evidence_digest(reorg_dict),
@@ -518,26 +547,29 @@ class FinalityEngine:
         is_canonical_finalized = tx_block_num <= finalized_height
 
         # Condition B: Confirmation depth calculation (defense-in-depth)
-        latest_height = min(head_a["number"], head_b["number"])
+        latest_height = min(head_num_a, head_num_b)
         confirmations = max(0, latest_height - tx_block_num + 1)
 
         block_timestamp_raw = tx_block_a.get("timestamp")
-        block_timestamp = (
-            datetime.fromtimestamp(block_timestamp_raw, tz=UTC)
-            if block_timestamp_raw
-            else datetime.now(UTC)
-        )
+        if (
+            isinstance(block_timestamp_raw, (int, float))
+            and not isinstance(block_timestamp_raw, bool)
+            and block_timestamp_raw >= 0
+        ):
+            block_timestamp = datetime.fromtimestamp(block_timestamp_raw, tz=UTC)
+        else:
+            block_timestamp = datetime.now(UTC)
 
         provider_evidence = {
             "primary_endpoint": self.provider_primary.sanitized_url,
             "secondary_endpoint": self.provider_secondary.sanitized_url,
-            "primary_latest_block": head_a["number"],
-            "secondary_latest_block": head_b["number"],
+            "primary_latest_block": head_num_a,
+            "secondary_latest_block": head_num_b,
             "primary_finalized_block": finalized_num_a,
             "secondary_finalized_block": finalized_num_b,
             "canonical_finalized_block": finalized_height,
             "tx_block_number": tx_block_num,
-            "tx_block_hash": tx_block_hash,
+            "tx_block_hash": norm_tx_block_hash,
             "confirmations": confirmations,
             "required_confirmations": req_confs,
             "is_canonical_finalized": is_canonical_finalized,
@@ -550,7 +582,7 @@ class FinalityEngine:
             evidence = FinalizedEvidence(
                 verification_status=FinalityStatus.AWAITING_FINALITY,
                 finalized_block_number=tx_block_num,
-                finalized_block_hash=tx_block_hash,
+                finalized_block_hash=norm_tx_block_hash,
                 confirmations=confirmations,
                 required_confirmations=req_confs,
                 block_timestamp=block_timestamp,
@@ -561,7 +593,7 @@ class FinalityEngine:
             evidence = FinalizedEvidence(
                 verification_status=FinalityStatus.FINALIZED,
                 finalized_block_number=tx_block_num,
-                finalized_block_hash=tx_block_hash,
+                finalized_block_hash=norm_tx_block_hash,
                 confirmations=confirmations,
                 required_confirmations=req_confs,
                 block_timestamp=block_timestamp,

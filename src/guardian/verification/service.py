@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -13,7 +15,11 @@ from guardian.domain.constants import (
     BSC_MAINNET_CHAIN_ID,
 )
 from guardian.security.address_poisoning import get_address_poisoning_warning
-from guardian.verification.decoder import decode_transfer_logs
+from guardian.verification.decoder import (
+    decode_transfer_logs,
+    parse_non_negative_int,
+    to_hex_str,
+)
 from guardian.verification.models import (
     DecisionStatus,
     DecodedTransfer,
@@ -31,19 +37,41 @@ from guardian.verification.parser import (
 
 logger = logging.getLogger("guardian.verification.service")
 
+_HEX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
+
+
+def _normalize_hex_hash(val: Any) -> str:
+    """Return lowercase 0x-prefixed 32-byte hex hash or empty string if invalid."""
+    h = to_hex_str(val)
+    return h if _HEX_HASH_RE.match(h) else ""
+
 
 def _compare_receipt_logs(logs_a: list[dict[str, Any]], logs_b: list[dict[str, Any]]) -> bool:
     """Compare log entries across two RPC provider receipts for consensus."""
+    if not isinstance(logs_a, (list, tuple)) or not isinstance(logs_b, (list, tuple)):
+        return False
     if len(logs_a) != len(logs_b):
         return False
     for la, lb in zip(logs_a, logs_b, strict=True):
-        if la.get("address") != lb.get("address"):
+        if not isinstance(la, Mapping) or not isinstance(lb, Mapping):
             return False
-        if la.get("topics") != lb.get("topics"):
+        if to_hex_str(la.get("address")) != to_hex_str(lb.get("address")):
             return False
-        if la.get("data") != lb.get("data"):
+        topics_a = la.get("topics")
+        topics_b = lb.get("topics")
+        if not isinstance(topics_a, (list, tuple)) or not isinstance(topics_b, (list, tuple)):
             return False
-        if la.get("logIndex") != lb.get("logIndex"):
+        if [to_hex_str(t) for t in topics_a] != [to_hex_str(t) for t in topics_b]:
+            return False
+        if to_hex_str(la.get("data")) != to_hex_str(lb.get("data")):
+            return False
+        idx_a_raw = la.get("logIndex")
+        idx_b_raw = lb.get("logIndex")
+        if idx_a_raw is None and idx_b_raw is None:
+            continue
+        idx_a = parse_non_negative_int(idx_a_raw)
+        idx_b = parse_non_negative_int(idx_b_raw)
+        if idx_a is None or idx_b is None or idx_a != idx_b:
             return False
     return True
 
@@ -182,12 +210,22 @@ class TransactionVerificationEngine:
                 verified_at=datetime.now(UTC),
             )
 
-        receipt_a: dict[str, Any] | None = (
-            res_receipt_a if isinstance(res_receipt_a, dict) or res_receipt_a is None else None
-        )
-        receipt_b: dict[str, Any] | None = (
-            res_receipt_b if isinstance(res_receipt_b, dict) or res_receipt_b is None else None
-        )
+        if (res_receipt_a is not None and not isinstance(res_receipt_a, Mapping)) or (
+            res_receipt_b is not None and not isinstance(res_receipt_b, Mapping)
+        ):
+            evidence["malformed_receipt_response"] = True
+            return VerificationResult(
+                decision_status=DecisionStatus.UNVERIFIABLE,
+                reason_code=ReasonCode.RPC_CONFLICT,
+                chain_id=BSC_MAINNET_CHAIN_ID,
+                transaction_hash=clean_tx_hash,
+                rpc_agreement=False,
+                evidence=evidence,
+                verified_at=datetime.now(UTC),
+            )
+
+        receipt_a: Mapping[str, Any] | None = res_receipt_a
+        receipt_b: Mapping[str, Any] | None = res_receipt_b
 
         if receipt_a is None and receipt_b is None:
             # Transaction is still pending / unmined
@@ -238,12 +276,32 @@ class TransactionVerificationEngine:
             }
         )
 
+        tx_hash_a = _normalize_hex_hash(receipt_a.get("transactionHash"))
+        tx_hash_b = _normalize_hex_hash(receipt_b.get("transactionHash"))
+        block_hash_a = _normalize_hex_hash(receipt_a.get("blockHash"))
+        block_hash_b = _normalize_hex_hash(receipt_b.get("blockHash"))
+        block_num_a = parse_non_negative_int(receipt_a.get("blockNumber"))
+        block_num_b = parse_non_negative_int(receipt_b.get("blockNumber"))
+        tx_status_a = parse_non_negative_int(receipt_a.get("status"))
+        tx_status_b = parse_non_negative_int(receipt_b.get("status"))
+        logs_a = receipt_a.get("logs")
+        logs_b = receipt_b.get("logs")
+        if logs_a is None:
+            logs_a = []
+        if logs_b is None:
+            logs_b = []
+
         if (
-            receipt_a.get("transactionHash") != receipt_b.get("transactionHash")
-            or receipt_a.get("status") != receipt_b.get("status")
-            or receipt_a.get("blockNumber") != receipt_b.get("blockNumber")
-            or receipt_a.get("blockHash") != receipt_b.get("blockHash")
-            or not _compare_receipt_logs(receipt_a.get("logs", []), receipt_b.get("logs", []))
+            not tx_hash_a
+            or tx_hash_a != tx_hash_b
+            or tx_hash_a != clean_tx_hash
+            or tx_status_a not in (0, 1)
+            or tx_status_a != tx_status_b
+            or block_num_a is None
+            or block_num_a != block_num_b
+            or not block_hash_a
+            or block_hash_a != block_hash_b
+            or not _compare_receipt_logs(logs_a, logs_b)
         ):
             return VerificationResult(
                 decision_status=DecisionStatus.UNVERIFIABLE,
@@ -255,9 +313,9 @@ class TransactionVerificationEngine:
                 verified_at=datetime.now(UTC),
             )
 
-        block_number: int = receipt_a["blockNumber"]
-        block_hash: str = receipt_a["blockHash"]
-        tx_status: int = receipt_a["status"]
+        block_number: int = block_num_a
+        block_hash: str = block_hash_a
+        tx_status: int = tx_status_a
 
         if tx_status == 0:
             evidence["revert_reason"] = "Transaction reverted on chain (status 0)"
@@ -276,8 +334,7 @@ class TransactionVerificationEngine:
                 verified_at=datetime.now(UTC),
             )
 
-        logs = receipt_a.get("logs", [])
-        decoding = decode_transfer_logs(logs, clean_tx_hash)
+        decoding = decode_transfer_logs(logs_a, clean_tx_hash)
 
         evidence["unrelated_logs_ignored"] = decoding.unrelated_logs_count
         evidence["valid_usdt_transfers_count"] = len(decoding.transfers)

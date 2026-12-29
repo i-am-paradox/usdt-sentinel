@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, TypeVar, cast
 
 from aiohttp import ClientError, ClientResponseError, ClientTimeout
@@ -31,6 +32,65 @@ from guardian.domain.constants import BSC_MAINNET_CHAIN_ID
 logger = logging.getLogger("guardian.blockchain.client")
 
 T = TypeVar("T")
+
+_HEX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
+_URL_IN_TEXT_RE = re.compile(r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def _sanitize_error_text(err: BaseException | str, endpoint_url: str = "") -> str:
+    """Scrub raw RPC endpoints and embedded URLs from error strings."""
+    text = str(err)
+    if endpoint_url:
+        text = text.replace(endpoint_url, sanitize_rpc_url(endpoint_url))
+    return _URL_IN_TEXT_RE.sub(lambda m: sanitize_rpc_url(m.group(0)), text)
+
+
+def _to_hex(val: Any) -> str:
+    """Normalize bytes, HexBytes, or hex string to a lowercase 0x-prefixed hex string."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return "0x" + bytes(val).hex()
+    if hasattr(val, "hex") and callable(val.hex):
+        h = str(val.hex()).strip()
+    elif isinstance(val, str):
+        h = val.strip()
+    else:
+        return ""
+    if not h:
+        return ""
+    if not h.lower().startswith("0x"):
+        h = f"0x{h}"
+    return h.lower()
+
+
+def _parse_rpc_int(value: Any, *, field_name: str, allow_zero: bool = True) -> int:
+    """Parse a non-boolean integer from an int or decimal/hex string."""
+    if isinstance(value, bool) or value is None:
+        raise MalformedResponseError(f"Invalid {field_name}: {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s or s.startswith(("+", "-")) or "_" in s:
+            raise MalformedResponseError(f"Invalid {field_name}: {value!r}")
+        try:
+            if s.lower().startswith("0x"):
+                if len(s) <= 2:
+                    raise ValueError("empty hex")
+                parsed = int(s, 16)
+            elif s.isascii() and s.isdigit():
+                parsed = int(s, 10)
+            else:
+                raise ValueError("non-numeric")
+        except ValueError as err:
+            raise MalformedResponseError(f"Invalid {field_name}: {value!r}") from err
+    else:
+        raise MalformedResponseError(f"Invalid {field_name}: {value!r}")
+
+    if parsed < 0 or (not allow_zero and parsed == 0):
+        raise MalformedResponseError(f"Invalid {field_name}: {value!r}")
+    return parsed
 
 
 class BlockchainClientError(Exception):
@@ -140,7 +200,8 @@ class BSCProviderClient:
                         self.max_attempts,
                     )
                 else:
-                    raise NonRetryableError(f"HTTP error {err.status}: {err.message}") from err
+                    safe_msg = _sanitize_error_text(err.message, self.endpoint_url)
+                    raise NonRetryableError(f"HTTP error {err.status}: {safe_msg}") from err
             except (ClientError, ConnectionError, OSError) as err:
                 last_exception = err
                 logger.warning(
@@ -156,13 +217,14 @@ class BSCProviderClient:
                 err_msg = str(err).lower()
                 if any(k in err_msg for k in ("rate limit", "busy", "timeout", "too many")):
                     last_exception = err
+                    safe_err = _sanitize_error_text(err, self.endpoint_url)
                     logger.warning(
                         "Transient RPC error on %s [%s] attempt %d/%d: %s",
                         self.provider_id.value,
                         operation_name,
                         attempt,
                         self.max_attempts,
-                        err,
+                        safe_err,
                     )
                 else:
                     raise
@@ -183,9 +245,14 @@ class BSCProviderClient:
             )
             raise TimeoutError(msg) from last_exception
 
+        safe_last = (
+            _sanitize_error_text(last_exception, self.endpoint_url)
+            if last_exception is not None
+            else "unknown error"
+        )
         msg = (
             f"Operation '{operation_name}' on {self.provider_id.value} "
-            f"failed after {self.max_attempts} attempts: {last_exception}"
+            f"failed after {self.max_attempts} attempts: {safe_last}"
         )
         raise TransientRPCError(msg) from last_exception
 
@@ -194,12 +261,7 @@ class BSCProviderClient:
 
         async def _call() -> int:
             chain_id = await self.web3.eth.chain_id
-            if not isinstance(chain_id, int):
-                try:
-                    chain_id = int(chain_id)
-                except (ValueError, TypeError) as err:
-                    raise MalformedResponseError(f"Chain ID is not an integer: {chain_id}") from err
-            return chain_id
+            return _parse_rpc_int(chain_id, field_name="chain ID", allow_zero=False)
 
         return await self._execute_with_retry(_call, "eth_chainId")
 
@@ -208,9 +270,7 @@ class BSCProviderClient:
 
         async def _call() -> int:
             num = await self.web3.eth.block_number
-            if not isinstance(num, int) or num <= 0:
-                raise MalformedResponseError(f"Invalid block number returned: {num}")
-            return num
+            return _parse_rpc_int(num, field_name="block number", allow_zero=False)
 
         return await self._execute_with_retry(_call, "eth_blockNumber")
 
@@ -219,27 +279,19 @@ class BSCProviderClient:
 
         async def _call() -> dict[str, Any]:
             block = await self.web3.eth.get_block(cast(Any, identifier))
-            if not block or "hash" not in block or "number" not in block:
+            if not isinstance(block, Mapping) or "hash" not in block or "number" not in block:
                 raise MalformedResponseError(f"Malformed block response for '{identifier}'")
 
-            block_num = block.get("number")
-            if not isinstance(block_num, int) or block_num < 0:
-                raise MalformedResponseError(f"Block number is invalid: {block_num}")
-
-            block_hash = block.get("hash")
-            if block_hash is not None and hasattr(block_hash, "hex"):
-                hash_hex = block_hash.hex()
-            elif block_hash is not None:
-                hash_hex = str(block_hash)
-            else:
+            block_num = _parse_rpc_int(block.get("number"), field_name="block number")
+            hash_hex = _to_hex(block.get("hash"))
+            if not hash_hex:
                 raise MalformedResponseError(f"Block hash is missing for '{identifier}'")
-
-            if not hash_hex.startswith("0x") or len(hash_hex) != 66:
+            if not _HEX_HASH_RE.match(hash_hex):
                 raise MalformedResponseError(f"Block hash format invalid: {hash_hex}")
 
             return {
                 "number": block_num,
-                "hash": hash_hex.lower(),
+                "hash": hash_hex,
                 "timestamp": block.get("timestamp"),
             }
 
@@ -288,6 +340,8 @@ class BSCProviderClient:
 
             if receipt is None:
                 return None
+            if not isinstance(receipt, Mapping):
+                raise MalformedResponseError(f"Malformed receipt response for '{tx_hash}'")
 
             if (
                 "status" not in receipt
@@ -297,38 +351,46 @@ class BSCProviderClient:
             ):
                 raise MalformedResponseError(f"Receipt missing mandatory fields for '{tx_hash}'")
 
-            def _to_hex(val: Any) -> str:
-                if hasattr(val, "hex"):
-                    h = val.hex()
-                else:
-                    h = str(val)
-                if not h.startswith("0x"):
-                    h = f"0x{h}"
-                return h.lower()
-
             tx_hash_hex = _to_hex(receipt.get("transactionHash"))
             block_hash_hex = _to_hex(receipt.get("blockHash"))
-            block_num = receipt.get("blockNumber")
-            status = receipt.get("status")
+            block_num = _parse_rpc_int(receipt.get("blockNumber"), field_name="receipt blockNumber")
+            status = _parse_rpc_int(receipt.get("status"), field_name="receipt status")
 
-            if not isinstance(block_num, int) or block_num < 0:
-                raise MalformedResponseError(f"Invalid blockNumber in receipt: {block_num}")
             if status not in (0, 1):
                 raise MalformedResponseError(f"Invalid status in receipt: {status}")
-            if len(tx_hash_hex) != 66 or len(block_hash_hex) != 66:
+            if not _HEX_HASH_RE.match(tx_hash_hex) or not _HEX_HASH_RE.match(block_hash_hex):
                 raise MalformedResponseError("Invalid hash format in receipt")
 
-            raw_logs = receipt.get("logs", [])
+            raw_logs = receipt.get("logs")
+            if raw_logs is None:
+                raw_logs = []
+            elif not isinstance(raw_logs, (list, tuple)):
+                raise MalformedResponseError("Malformed logs list in receipt")
+
             normalized_logs: list[dict[str, Any]] = []
             for idx, log in enumerate(raw_logs):
+                if not isinstance(log, Mapping):
+                    continue
                 addr = log.get("address")
                 if not addr:
                     continue
-                topics = [_to_hex(t) for t in log.get("topics", [])]
-                data = _to_hex(log.get("data", "0x"))
-                log_idx = log.get("logIndex")
-                if log_idx is None:
-                    log_idx = idx
+                raw_topics = log.get("topics")
+                topics_seq = raw_topics if isinstance(raw_topics, (list, tuple)) else []
+                topics = [_to_hex(t) for t in topics_seq]
+                data_val = log.get("data", "0x")
+                data = _to_hex(data_val) or "0x"
+                raw_log_idx = log.get("logIndex")
+                log_idx = (
+                    idx
+                    if raw_log_idx is None
+                    else _parse_rpc_int(raw_log_idx, field_name="logIndex")
+                )
+                raw_log_block = log.get("blockNumber")
+                log_block_num = (
+                    block_num
+                    if raw_log_block is None
+                    else _parse_rpc_int(raw_log_block, field_name="log blockNumber")
+                )
 
                 norm_addr = (
                     Web3.to_checksum_address(addr) if Web3.is_address(addr) else str(addr).lower()
@@ -338,10 +400,10 @@ class BSCProviderClient:
                         "address": norm_addr,
                         "topics": topics,
                         "data": data,
-                        "logIndex": log_idx if isinstance(log_idx, int) else int(log_idx),
-                        "transactionHash": _to_hex(log.get("transactionHash", tx_hash_hex)),
-                        "blockNumber": int(log.get("blockNumber", block_num)),
-                        "blockHash": _to_hex(log.get("blockHash", block_hash_hex)),
+                        "logIndex": log_idx,
+                        "transactionHash": _to_hex(log.get("transactionHash")) or tx_hash_hex,
+                        "blockNumber": log_block_num,
+                        "blockHash": _to_hex(log.get("blockHash")) or block_hash_hex,
                     }
                 )
 
@@ -381,8 +443,16 @@ class BSCProviderClient:
 
         async def _call() -> list[dict[str, Any]]:
             filter_params: dict[str, Any] = {
-                "fromBlock": hex(from_block) if isinstance(from_block, int) else from_block,
-                "toBlock": hex(to_block) if isinstance(to_block, int) else to_block,
+                "fromBlock": (
+                    hex(from_block)
+                    if isinstance(from_block, int) and not isinstance(from_block, bool)
+                    else from_block
+                ),
+                "toBlock": (
+                    hex(to_block)
+                    if isinstance(to_block, int) and not isinstance(to_block, bool)
+                    else to_block
+                ),
             }
             if address:
                 if isinstance(address, list):
@@ -416,8 +486,9 @@ class BSCProviderClient:
                         "-32601",
                     )
                 ):
+                    safe_err = _sanitize_error_text(err, self.endpoint_url)
                     raise LogQueryUnsupportedError(
-                        f"Provider {self.provider_id.value} does not support eth_getLogs: {err}"
+                        f"Provider {self.provider_id.value} does not support eth_getLogs: {safe_err}"
                     ) from err
                 if any(
                     k in err_msg
@@ -433,46 +504,51 @@ class BSCProviderClient:
                         "-32005",
                     )
                 ):
+                    safe_err = _sanitize_error_text(err, self.endpoint_url)
                     raise LogQueryLimitExceededError(
-                        f"Provider {self.provider_id.value} log query limit exceeded: {err}"
+                        f"Provider {self.provider_id.value} log query limit exceeded: {safe_err}"
                     ) from err
                 raise
 
-            def _to_hex(val: Any) -> str:
-                if hasattr(val, "hex"):
-                    h = val.hex()
-                else:
-                    h = str(val)
-                if not h.startswith("0x"):
-                    h = f"0x{h}"
-                return h.lower()
+            if raw_logs is None:
+                return []
+            if not isinstance(raw_logs, (list, tuple)):
+                raise MalformedResponseError("Malformed logs list from eth_getLogs")
 
             normalized_logs: list[dict[str, Any]] = []
             for idx, log in enumerate(raw_logs):
+                if not isinstance(log, Mapping):
+                    continue
                 addr = log.get("address")
                 if not addr:
                     continue
                 norm_addr = (
                     Web3.to_checksum_address(addr) if Web3.is_address(addr) else str(addr).lower()
                 )
-                top_list = [_to_hex(t) for t in log.get("topics", [])]
-                data_hex = _to_hex(log.get("data", "0x"))
-                tx_h = _to_hex(log.get("transactionHash", "0x"))
-                blk_h = _to_hex(log.get("blockHash", "0x"))
+                raw_topics = log.get("topics")
+                topics_seq = raw_topics if isinstance(raw_topics, (list, tuple)) else []
+                top_list = [_to_hex(t) for t in topics_seq]
+                data_hex = _to_hex(log.get("data", "0x")) or "0x"
+                tx_h = _to_hex(log.get("transactionHash", "0x")) or "0x"
+                blk_h = _to_hex(log.get("blockHash", "0x")) or "0x"
                 blk_n = log.get("blockNumber")
                 log_i = log.get("logIndex")
-                if log_i is None:
-                    log_i = idx
+                parsed_blk_n = (
+                    0 if blk_n is None else _parse_rpc_int(blk_n, field_name="log blockNumber")
+                )
+                parsed_log_i = (
+                    idx if log_i is None else _parse_rpc_int(log_i, field_name="logIndex")
+                )
 
                 normalized_logs.append(
                     {
                         "address": norm_addr,
                         "topics": top_list,
                         "data": data_hex,
-                        "blockNumber": int(blk_n) if blk_n is not None else 0,
+                        "blockNumber": parsed_blk_n,
                         "blockHash": blk_h,
                         "transactionHash": tx_h,
-                        "logIndex": log_i if isinstance(log_i, int) else int(log_i),
+                        "logIndex": parsed_log_i,
                     }
                 )
             return normalized_logs
